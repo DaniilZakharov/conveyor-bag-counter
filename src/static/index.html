@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Conveyor Bag Counter & Anomaly Monitor</title>
+  <meta name="description" content="Industrial computer vision system for real-time conveyor bag counting and anomaly detection with MMDetection and ByteTrack.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/css/styles.css">
+</head>
+<body>
+
+  <!-- Toast Notification Container -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <!-- Header Navigation -->
+  <header>
+    <div class="logo-group">
+      <div class="logo-icon">CB</div>
+      <div class="logo-text">
+        <h1>Conveyor Bag Counter</h1>
+        <p>Industrial Computer Vision & Anomaly Monitor</p>
+      </div>
+    </div>
+    <div class="header-status">
+      <!-- Active Learning Queue Counter -->
+      <a href="/api/tasks/active-learning/export.json" target="_blank" class="header-link-badge" id="al-queue-badge" title="Export queued frames to Label Studio">
+        <span class="badge-icon">🏷️</span>
+        <span>Active Learning: <b id="al-queue-count">0</b> queued</span>
+      </a>
+
+      <!-- Benchmark Button -->
+      <button class="btn btn-secondary btn-sm" id="btn-open-benchmark">
+        <span>⚡ ONNX Benchmark</span>
+      </button>
+
+      <div class="status-badge" id="system-status-badge">
+        <span class="pulse-dot"></span>
+        <span id="system-status-text">System Online (CUDA)</span>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main Content Dashboard -->
+  <main>
+    
+    <!-- 1. Video Upload Section -->
+    <section class="glass-card" id="upload-section">
+      <div class="upload-dropzone" id="dropzone">
+        <input type="file" id="file-input" accept="video/mp4,video/avi,video/quicktime,video/x-matroska" style="display: none;">
+        <div class="upload-icon">📹</div>
+        <h3>Drop conveyor video here or click to browse</h3>
+        <p>Supports MP4, AVI, MOV up to 500MB. Uses MMDetection & ByteTrack on GPU.</p>
+        <div class="actions-bar" style="justify-content: center; margin-top: 20px;">
+          <button class="btn btn-primary" id="btn-browse-file">Select Video File</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 1.5. Interactive ROI Line Calibration Section (Shown after video selection) -->
+    <section class="glass-card" id="calibration-section" style="display: none;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px;">
+        <div>
+          <h2 style="font-size: 1.15rem; font-weight: 700;">🎯 Interactive Line ROI Calibration</h2>
+          <p style="font-size: 0.8rem; color: var(--text-secondary); margin-top: 4px;">
+            Drag the <span style="color: var(--accent-emerald); font-weight: 700;">GREEN</span> (Start) and <span style="color: var(--accent-rose); font-weight: 700;">RED</span> (End) handles on the first video frame to position the virtual counting line.
+          </p>
+        </div>
+        <div class="line-coords-display">
+          <span class="coord-pill start-pill">Start: <b id="coord-start-val">(420, 160)</b></span>
+          <span class="coord-arrow">➔</span>
+          <span class="coord-pill end-pill">End: <b id="coord-end-val">(180, 340)</b></span>
+        </div>
+      </div>
+
+      <!-- Interactive Canvas Area -->
+      <div class="canvas-wrapper">
+        <canvas id="roi-canvas" width="640" height="360"></canvas>
+        <div class="canvas-hint-overlay">
+          <span>💡 Click & Drag handles to adjust line position</span>
+        </div>
+      </div>
+
+      <!-- Calibration Toolbar & Controls -->
+      <div class="calibration-toolbar">
+        <div class="presets-group">
+          <span style="font-size: 0.8rem; color: var(--text-muted); margin-right: 8px;">Presets:</span>
+          <button class="btn btn-secondary btn-sm" id="preset-default">📐 Conveyor Diagonal</button>
+          <button class="btn btn-secondary btn-sm" id="preset-horizontal">↔️ Horizontal Middle</button>
+          <button class="btn btn-secondary btn-sm" id="preset-vertical">↕️ Vertical Center</button>
+          <button class="btn btn-secondary btn-sm" id="preset-reset">🔄 Reset</button>
+        </div>
+
+        <div class="actions-bar" style="margin-top: 0;">
+          <button class="btn btn-secondary" id="btn-cancel-calibration">Change Video</button>
+          <button class="btn btn-primary" id="btn-start-with-line">🚀 Start Processing with Calibrated Line</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. Active Processing Monitor Section (Hidden by default until task starts) -->
+    <section class="glass-card" id="monitor-section" style="display: none;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px;">
+        <h2 style="font-size: 1.1rem; font-weight: 700;">Task Live Monitor: <span id="monitor-task-id" style="color: var(--accent-cyan);">--</span></h2>
+        <span class="badge-tag badge-info" id="monitor-status-tag">PROCESSING</span>
+      </div>
+
+      <!-- Real-time KPI Cards -->
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-title">Bags Counted</div>
+          <div class="kpi-value counter" id="kpi-bag-count">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-title">Anomalies Detected</div>
+          <div class="kpi-value anomalies" id="kpi-anomalies-count">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-title">Processing Speed</div>
+          <div class="kpi-value fps" id="kpi-fps">0.0 <span style="font-size: 1rem; color: var(--text-secondary);">FPS</span></div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-title">Frames Processed</div>
+          <div class="kpi-value frames" id="kpi-frames">0 / 0</div>
+        </div>
+      </div>
+
+      <!-- Live Progress Bar -->
+      <div class="progress-container">
+        <div class="progress-header">
+          <span id="progress-percent-label">0%</span>
+          <span id="progress-eta-label">Calculating ETA...</span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill" id="progress-fill"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. Results Video Player & Anomaly Analytics Section -->
+    <section class="glass-card" id="results-section" style="display: none;">
+      <h2 style="font-size: 1.2rem; font-weight: 700; margin-bottom: 20px;">Analysis Results & Telemetry</h2>
+      
+      <div class="results-grid">
+        
+        <!-- Video Player -->
+        <div>
+          <div class="video-container">
+            <video id="result-video-player" controls playsinline preload="auto">
+              <source id="video-source" src="" type="video/mp4">
+              Your browser does not support HTML5 video.
+            </video>
+          </div>
+          
+          <div class="actions-bar">
+            <a href="#" class="btn btn-primary" id="btn-download-video" download>Download Annotated Video (H.264)</a>
+            <a href="#" class="btn btn-secondary" id="btn-export-trucks">Export Truck Batches (CSV)</a>
+            <a href="#" class="btn btn-secondary" id="btn-export-csv">Export Anomaly Log (CSV)</a>
+            <a href="#" class="btn btn-secondary" id="btn-export-json">Export Full Report (JSON)</a>
+          </div>
+        </div>
+
+        <!-- Anomaly Timeline & Truck Batches -->
+        <div>
+          <!-- Truck Loading Batches Card -->
+          <div style="margin-bottom: 20px;">
+            <h3 style="font-size: 1rem; font-weight: 600; margin-bottom: 8px; color: var(--accent-cyan);">🚚 Vehicle Loading Batches (<span id="trucks-total-badge">0</span> trucks)</h3>
+            <p style="font-size: 0.75rem; color: var(--text-secondary); margin-bottom: 10px;">Automatic loading cycle segmentation with uncompleted bag deductions.</p>
+            <div class="anomaly-table-container" style="max-height: 180px;">
+              <table class="anomaly-table">
+                <thead>
+                  <tr>
+                    <th>Truck</th>
+                    <th>Time Interval</th>
+                    <th>Duration</th>
+                    <th>Loaded (Net)</th>
+                    <th>On Belt</th>
+                  </tr>
+                </thead>
+                <tbody id="trucks-table-body">
+                  <tr>
+                    <td colspan="5" style="text-align: center; color: var(--text-muted);">No truck batch data</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Anomaly Timeline & Log with Active Learning Action -->
+          <div>
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+              <h3 style="font-size: 1rem; font-weight: 600;">Anomaly Log (<span id="anomalies-total-badge">0</span> events)</h3>
+              <a href="/api/tasks/active-learning/export.json" target="_blank" style="font-size: 0.75rem; color: var(--accent-cyan); text-decoration: none;">📥 Export Label Studio JSON</a>
+            </div>
+            <p style="font-size: 0.75rem; color: var(--text-secondary); margin-bottom: 10px;">Click row to seek video player. Click 🏷️ to send frame to Active Learning queue.</p>
+
+            <div class="anomaly-table-container" style="max-height: 230px;">
+              <table class="anomaly-table">
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Type</th>
+                    <th>Severity</th>
+                    <th>Description</th>
+                    <th>Active Learning</th>
+                  </tr>
+                </thead>
+                <tbody id="anomalies-table-body">
+                  <tr>
+                    <td colspan="5" style="text-align: center; color: var(--text-muted);">No anomalies recorded</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+      </div>
+
+      <!-- Bag Counting Keyframe Gallery (Visual Debugger) -->
+      <div style="margin-top: 28px; padding-top: 20px; border-top: 1px solid var(--border-glass);">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; flex-wrap: wrap; gap: 10px;">
+          <div>
+            <h3 style="font-size: 1.1rem; font-weight: 700; color: var(--accent-cyan); display: flex; align-items: center; gap: 8px;">
+              <span>🖼️</span> Bag Crossing Keyframes Debug Gallery (<span id="crossings-total-badge">0</span> frames)
+            </h3>
+            <p style="font-size: 0.75rem; color: var(--text-secondary); margin-top: 2px;">
+              Все кадры, в момент которых сработал счётчик (+1 или -1), для быстрой визуальной проверки точности детекции и трекинга.
+            </p>
+          </div>
+          <a href="#" class="btn btn-secondary btn-sm" id="btn-export-crossings-zip" target="_blank">
+            📦 Скачать все кадры с разметкой (ZIP)
+          </a>
+        </div>
+
+        <div class="crossings-gallery-grid" id="crossings-gallery-grid">
+          <div style="grid-column: 1 / -1; text-align: center; color: var(--text-muted); padding: 30px 0;">
+            Кадры подсчета загружаются...
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. Previous Tasks History Section -->
+    <section class="glass-card" id="history-section">
+      <h3 style="font-size: 1rem; font-weight: 600; margin-bottom: 12px;">Recent Tasks History</h3>
+      <div class="anomaly-table-container">
+        <table class="anomaly-table">
+          <thead>
+            <tr>
+              <th>Task ID</th>
+              <th>Filename</th>
+              <th>Status</th>
+              <th>Bags</th>
+              <th>Anomalies</th>
+              <th>Created</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="history-table-body">
+            <tr>
+              <td colspan="7" style="text-align: center; color: var(--text-muted);">Loading tasks history...</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- 5. ONNX & TensorRT Benchmark Modal -->
+  <div class="modal-backdrop" id="benchmark-modal" style="display: none;">
+    <div class="modal-card">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px;">
+        <h2 style="font-size: 1.2rem; font-weight: 700; color: var(--accent-cyan);">⚡ ONNX Runtime Inference Benchmark</h2>
+        <button class="modal-close" id="btn-close-benchmark">&times;</button>
+      </div>
+
+      <p style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 16px;">
+        Compares native PyTorch inference against an optimized ONNX computational graph.
+      </p>
+
+      <div id="benchmark-loading" style="text-align: center; padding: 30px; display: none;">
+        <div class="spinner"></div>
+        <p style="margin-top: 12px; color: var(--text-secondary);">Executing 100 benchmark iterations on hardware...</p>
+      </div>
+
+      <div id="benchmark-results-content">
+        <div class="benchmark-grid">
+          <div class="benchmark-engine-card">
+            <div class="engine-title">PyTorch (Baseline)</div>
+            <div class="engine-fps" id="bench-py-fps">-- <span style="font-size: 1rem;">FPS</span></div>
+            <div class="engine-stat">Latency (p50): <b id="bench-py-p50">--</b></div>
+            <div class="engine-stat">Latency (p95): <b id="bench-py-p95">--</b></div>
+          </div>
+          <div class="benchmark-engine-card highlight">
+            <div class="engine-title">ONNX Runtime (Optimized)</div>
+            <div class="engine-fps accent" id="bench-ort-fps">-- <span style="font-size: 1rem;">FPS</span></div>
+            <div class="engine-stat">Latency (p50): <b id="bench-ort-p50">--</b></div>
+            <div class="engine-stat">Latency (p95): <b id="bench-ort-p95">--</b></div>
+          </div>
+        </div>
+
+        <div class="speedup-banner" id="bench-speedup-banner">
+          🚀 Acceleration Speedup: <b id="bench-speedup-val">--</b> throughput gain
+        </div>
+
+        <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 14px;" id="bench-hw-info">
+          Hardware: --
+        </div>
+      </div>
+
+      <div class="actions-bar" style="justify-content: flex-end; margin-top: 20px;">
+        <button class="btn btn-primary" id="btn-run-benchmark-now">🔄 Run Again</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Footer -->
+  <footer>
+    <p>Conveyor Bag Counter & Anomaly Monitoring Platform &bull; Built with FastAPI, MMDetection, ByteTrack, ONNX Runtime, and Docker</p>
+  </footer>
+
+  <script src="/static/js/player.js"></script>
+  <script src="/static/js/app.js"></script>
+</body>
+</html>
