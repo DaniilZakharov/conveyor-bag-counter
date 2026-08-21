@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   conveyor-counter:
     build:
@@ -14,10 +12,10 @@ services:
       - DEVICE=cuda  # Uses CUDA GPU if available, falls back gracefully to CPU
       - DEBUG=false
       - CONFIDENCE_THRESHOLD=0.40
-      - LINE_START_X=420
-      - LINE_START_Y=160
-      - LINE_END_X=180
-      - LINE_END_Y=340
+      - LINE_START_X=222
+      - LINE_START_Y=156
+      - LINE_END_X=366
+      - LINE_END_Y=183
     volumes:
       # Persistent host directories for uploads, outputs, and models
       - ./data/uploads:/app/data/uploads
