@@ -195,11 +195,20 @@ class DatabaseManager:
         if not anomalies:
             return
         now = datetime.now(timezone.utc).isoformat()
+
+        def _clean_enum_str(val: Any) -> str:
+            if hasattr(val, "value"):
+                return str(val.value).lower()
+            s = str(val).lower()
+            if s.startswith("anomalytype.") or s.startswith("anomalyseverity."):
+                return s.split(".", 1)[1].lower()
+            return s
+
         rows = [
             (
                 task_id,
-                str(a.get("type")),
-                str(a.get("severity")),
+                _clean_enum_str(a.get("type", "conveyor_jam")),
+                _clean_enum_str(a.get("severity", "info")),
                 float(a.get("timestamp_sec", 0.0)),
                 int(a.get("frame_idx", 0)),
                 a.get("track_id"),
@@ -256,6 +265,17 @@ class DatabaseManager:
                     item["metrics"] = (
                         json.loads(item["metrics_json"]) if item["metrics_json"] else {}
                     )
+                    # Normalize string enum representations if stored with prefix
+                    raw_type = str(item.get("type", "")).lower()
+                    if "anomalytype." in raw_type:
+                        raw_type = raw_type.replace("anomalytype.", "")
+                    item["type"] = raw_type
+
+                    raw_sev = str(item.get("severity", "")).lower()
+                    if "anomalyseverity." in raw_sev:
+                        raw_sev = raw_sev.replace("anomalyseverity.", "")
+                    item["severity"] = raw_sev
+
                     results.append(item)
                 return results
 
