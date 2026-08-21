@@ -1,7 +1,31 @@
 /**
- * Conveyor Bag Counter Web Application Controller
- * Handles ROI Line Calibration on Video Frame, Task Submission, WebSocket Live Stream, Active Learning, and ONNX Benchmarks.
+ * Контроллер веб-приложения подсчёта мешков на конвейере
+ * Управляет интерактивной калибровкой линии ROI на кадре видео, отправкой задач,
+ * WebSocket-стримингом в реальном времени, доразметкой Active Learning и бенчмарком ONNX.
  */
+
+const ANOMALY_TYPE_LABELS = {
+  conveyor_jam: 'Затор конвейера',
+  bag_overlap: 'Сдвоенные мешки',
+  reverse_motion: 'Обратный ход',
+  abnormal_size: 'Аномальный размер',
+  confidence_dip: 'Падение уверенности',
+  video_source_issue: 'Сбой видеопотока',
+};
+
+const SEVERITY_LABELS = {
+  critical: 'Критическая',
+  warning: 'Предупреждение',
+  info: 'Инфо',
+};
+
+const STATUS_LABELS = {
+  PENDING: 'В ОЧЕРЕДИ',
+  UPLOADING: 'ЗАГРУЗКА',
+  PROCESSING: 'ОБРАБОТКА',
+  COMPLETED: 'ЗАВЕРШЕНО',
+  FAILED: 'ОШИБКА',
+};
 
 class ToastManager {
   static show(message, type = 'info') {
@@ -29,7 +53,7 @@ class CanvasROICalibrator {
     this.ctx = canvas.getContext('2d');
     this.onCoordsChange = onCoordsChange;
 
-    // Default Calibrated Coordinates in 640x360 space
+    // Координаты по умолчанию в пространстве 640x360
     this.line = {
       start: { x: 34, y: 317 },
       end: { x: 263, y: 314 },
@@ -136,10 +160,10 @@ class CanvasROICalibrator {
     const { ctx, canvas } = this;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-    // 1. Draw video background frame
+    // 1. Отрисовка фонового кадра видео
     if (this.frameImage) {
       ctx.drawImage(this.frameImage, 0, 0, canvas.width, canvas.height);
-      // Subtle contrast vignette
+      // Легкое затемнение для контраста
       ctx.fillStyle = 'rgba(9, 13, 22, 0.2)';
       ctx.fillRect(0, 0, canvas.width, canvas.height);
     } else {
@@ -159,7 +183,7 @@ class CanvasROICalibrator {
 
     const { start, end } = this.line;
 
-    // 2. Draw Virtual Counting Line with Neon Glow
+    // 2. Линия подсчета с неоновым свечением
     ctx.save();
     ctx.strokeStyle = '#38bdf8';
     ctx.lineWidth = 4;
@@ -172,7 +196,7 @@ class CanvasROICalibrator {
     ctx.stroke();
     ctx.restore();
 
-    // 3. Direction Label & Arrow
+    // 3. Стрелка и метка направления
     const midX = (start.x + end.x) / 2;
     const midY = (start.y + end.y) / 2;
 
@@ -182,14 +206,14 @@ class CanvasROICalibrator {
     ctx.shadowBlur = 6;
     ctx.font = 'bold 11px Inter, sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText('COUNTING LINE (DIRECTION ➔)', midX, midY - 14);
+    ctx.fillText('ЛИНИЯ ПОДСЧЁТА (НАПРАВЛЕНИЕ ➔)', midX, midY - 14);
     ctx.restore();
 
-    // 4. Draw Start Handle (GREEN)
-    this.drawHandle(start.x, start.y, '#10b981', 'START (A)');
+    // 4. Зеленый маркер начала
+    this.drawHandle(start.x, start.y, '#10b981', 'НАЧАЛО (A)');
 
-    // 5. Draw End Handle (RED)
-    this.drawHandle(end.x, end.y, '#f43f5e', 'END (B)');
+    // 5. Красный маркер конца
+    this.drawHandle(end.x, end.y, '#f43f5e', 'КОНЕЦ (B)');
   }
 
   drawHandle(x, y, color, label) {
@@ -198,19 +222,19 @@ class CanvasROICalibrator {
     ctx.shadowColor = color;
     ctx.shadowBlur = 16;
 
-    // Outer neon ring
+    // Внешнее неоновое кольцо
     ctx.fillStyle = color;
     ctx.beginPath();
     ctx.arc(x, y, this.handleRadius, 0, Math.PI * 2);
     ctx.fill();
 
-    // Inner bright core
+    // Внутреннее светлое ядро
     ctx.fillStyle = '#ffffff';
     ctx.beginPath();
     ctx.arc(x, y, this.handleRadius - 5, 0, Math.PI * 2);
     ctx.fill();
 
-    // Label with text shadow
+    // Текстовая подпись
     ctx.shadowColor = '#000000';
     ctx.shadowBlur = 4;
     ctx.fillStyle = '#ffffff';
@@ -238,7 +262,7 @@ class AppController {
   }
 
   initElements() {
-    // Upload & Calibration
+    // Загрузка и калибровка
     this.dropzone = document.getElementById('dropzone');
     this.fileInput = document.getElementById('file-input');
     this.btnBrowse = document.getElementById('btn-browse-file');
@@ -250,13 +274,13 @@ class AppController {
     this.btnStartWithLine = document.getElementById('btn-start-with-line');
     this.btnCancelCalibration = document.getElementById('btn-cancel-calibration');
 
-    // Presets
+    // Пресеты
     this.presetDefault = document.getElementById('preset-default');
     this.presetHorizontal = document.getElementById('preset-horizontal');
     this.presetVertical = document.getElementById('preset-vertical');
     this.presetReset = document.getElementById('preset-reset');
 
-    // Monitor
+    // Монитор
     this.monitorSection = document.getElementById('monitor-section');
     this.monitorTaskId = document.getElementById('monitor-task-id');
     this.monitorStatusTag = document.getElementById('monitor-status-tag');
@@ -268,7 +292,7 @@ class AppController {
     this.progressPercentLabel = document.getElementById('progress-percent-label');
     this.progressEtaLabel = document.getElementById('progress-eta-label');
 
-    // Results & Analytics
+    // Результаты и аналитика
     this.resultsSection = document.getElementById('results-section');
     this.anomaliesTableBody = document.getElementById('anomalies-table-body');
     this.anomaliesTotalBadge = document.getElementById('anomalies-total-badge');
@@ -282,12 +306,12 @@ class AppController {
     this.crossingsTotalBadge = document.getElementById('crossings-total-badge');
     this.btnExportCrossingsZip = document.getElementById('btn-export-crossings-zip');
 
-    // History & Header
+    // История и статус
     this.historyTableBody = document.getElementById('history-table-body');
     this.statusBadgeText = document.getElementById('system-status-text');
     this.alQueueCount = document.getElementById('al-queue-count');
 
-    // Benchmark Modal
+    // Модальное окно бенчмарка
     this.btnOpenBenchmark = document.getElementById('btn-open-benchmark');
     this.benchmarkModal = document.getElementById('benchmark-modal');
     this.btnCloseBenchmark = document.getElementById('btn-close-benchmark');
@@ -309,13 +333,13 @@ class AppController {
       this.coordStartVal.textContent = `(${start.x}, ${start.y})`;
       this.coordEndVal.textContent = `(${end.x}, ${end.y})`;
     });
-    // Set default coordinates display
+    // Отображение координат по умолчанию
     this.coordStartVal.textContent = '(34, 317)';
     this.coordEndVal.textContent = '(263, 314)';
   }
 
   bindEvents() {
-    // Browse & Dropzone
+    // Выбор файла и Drag-and-drop
     this.btnBrowse.addEventListener('click', (e) => {
       e.stopPropagation();
       this.fileInput.click();
@@ -329,7 +353,6 @@ class AppController {
       }
     });
 
-    // Drag & Drop
     ['dragenter', 'dragover'].forEach((name) => {
       this.dropzone.addEventListener(name, (e) => {
         e.preventDefault();
@@ -350,7 +373,7 @@ class AppController {
       }
     });
 
-    // Calibration Controls
+    // Управление калибровкой
     this.btnStartWithLine.addEventListener('click', () => {
       if (this.selectedVideoFile) {
         this.uploadVideoFile(this.selectedVideoFile, this.calibrator.getCoordinates());
@@ -364,13 +387,13 @@ class AppController {
       this.fileInput.value = '';
     });
 
-    // Calibration Presets
+    // Пресеты калибровки
     this.presetDefault.addEventListener('click', () => this.calibrator.setCoordinates(34, 317, 263, 314));
     this.presetHorizontal.addEventListener('click', () => this.calibrator.setCoordinates(222, 156, 366, 183));
     this.presetVertical.addEventListener('click', () => this.calibrator.setCoordinates(290, 80, 290, 260));
     this.presetReset.addEventListener('click', () => this.calibrator.setCoordinates(34, 317, 263, 314));
 
-    // Benchmark Modal
+    // Бенчмарк
     this.btnOpenBenchmark.addEventListener('click', () => this.openBenchmarkModal());
     this.btnCloseBenchmark.addEventListener('click', () => this.closeBenchmarkModal());
     this.btnRunBenchmarkNow.addEventListener('click', () => this.runLiveBenchmark());
@@ -384,11 +407,11 @@ class AppController {
     this.uploadSection.style.display = 'none';
     this.calibrationSection.style.display = 'block';
     
-    // Always default to calibrated conveyor line (34, 317) -> (263, 314)
+    // Всегда устанавливаем калиброванную линию (34, 317) -> (263, 314)
     this.calibrator.setCoordinates(34, 317, 263, 314);
-    ToastManager.show(`Extracting first video frame for calibration...`, 'info');
+    ToastManager.show(`Извлечение первого кадра для калибровки...`, 'info');
 
-    // 1. First attempt: Server-side OpenCV keyframe extractor (100% reliable on all video codecs)
+    // 1. Первая попытка: серверный экстрактор первого кадра через OpenCV (100% совместимость)
     const formData = new FormData();
     formData.append('file', file);
 
@@ -403,16 +426,16 @@ class AppController {
         const img = new Image();
         img.onload = () => {
           this.calibrator.setFrameImage(img);
-          ToastManager.show(`Frame loaded. Position line & click Start!`, 'success');
+          ToastManager.show(`Кадр загружен. Настройте линию и нажмите «Запустить обработку»!`, 'success');
         };
         img.src = URL.createObjectURL(blob);
         return;
       }
     } catch (e) {
-      console.warn('Backend preview extractor fallback to client-side:', e);
+      console.warn('Серверный экстрактор недоступен, fallback на HTML5 video:', e);
     }
 
-    // 2. Fallback: Client-side HTML5 offscreen video
+    // 2. Fallback: клиентское извлечение через HTML5 video canvas
     try {
       const tempVideo = document.createElement('video');
       tempVideo.preload = 'auto';
@@ -438,7 +461,7 @@ class AppController {
       };
       tempVideo.load();
     } catch (err) {
-      console.error('Failed extracting client-side frame:', err);
+      console.error('Ошибка клиентского извлечения кадра:', err);
     }
   }
 
@@ -448,10 +471,10 @@ class AppController {
       const data = await res.json();
       if (data.status === 'healthy') {
         const device = data.device.toUpperCase();
-        this.statusBadgeText.textContent = `System Online (${device})`;
+        this.statusBadgeText.textContent = `Система онлайн (${device})`;
       }
     } catch (e) {
-      this.statusBadgeText.textContent = 'Backend Offline';
+      this.statusBadgeText.textContent = 'Сервер офлайн';
       this.statusBadgeText.parentElement.style.borderColor = 'var(--accent-rose)';
     }
   }
@@ -462,7 +485,7 @@ class AppController {
       const data = await res.json();
       this.alQueueCount.textContent = data.total_queued || 0;
     } catch (e) {
-      console.warn('Failed fetching active learning queue:', e);
+      console.warn('Ошибка получения очереди Active Learning:', e);
     }
   }
 
@@ -482,10 +505,10 @@ class AppController {
     this.monitorSection.style.display = 'block';
     this.resultsSection.style.display = 'none';
 
-    this.monitorTaskId.textContent = 'Uploading...';
-    this.monitorStatusTag.textContent = 'UPLOADING';
+    this.monitorTaskId.textContent = 'Загрузка...';
+    this.monitorStatusTag.textContent = 'ЗАГРУЗКА';
     this.progressFill.style.width = '10%';
-    this.progressPercentLabel.textContent = 'Uploading video file...';
+    this.progressPercentLabel.textContent = 'Загрузка видеофайла на сервер...';
 
     try {
       const res = await fetch('/api/tasks/upload', {
@@ -495,7 +518,7 @@ class AppController {
 
       if (!res.ok) {
         const err = await res.json();
-        ToastManager.show(err.detail || 'Upload failed', 'error');
+        ToastManager.show(err.detail || 'Ошибка загрузки файла', 'error');
         this.uploadSection.style.display = 'block';
         this.monitorSection.style.display = 'none';
         return;
@@ -504,12 +527,12 @@ class AppController {
       const task = await res.json();
       this.currentTaskId = task.id;
       this.monitorTaskId.textContent = task.id.substring(0, 8);
-      this.monitorStatusTag.textContent = task.status;
-      ToastManager.show(`Task #${task.id.substring(0, 8)} started!`, 'success');
+      this.monitorStatusTag.textContent = STATUS_LABELS[task.status] || task.status;
+      ToastManager.show(`Задача #${task.id.substring(0, 8)} успешно запущена!`, 'success');
       this.connectTaskWebSocket(task.id);
       this.fetchTaskHistory();
     } catch (e) {
-      ToastManager.show(`Upload error: ${e.message}`, 'error');
+      ToastManager.show(`Ошибка загрузки: ${e.message}`, 'error');
       this.uploadSection.style.display = 'block';
       this.monitorSection.style.display = 'none';
     }
@@ -529,12 +552,12 @@ class AppController {
         const msg = JSON.parse(event.data);
         this.handleWebSocketMessage(msg);
       } catch (e) {
-        console.error('Failed parsing WS message:', e);
+        console.error('Ошибка парсинга WebSocket сообщения:', e);
       }
     };
 
-    this.ws.onerror = (e) => console.warn('WebSocket error:', e);
-    this.ws.onclose = () => console.log('WebSocket closed');
+    this.ws.onerror = (e) => console.warn('WebSocket ошибка:', e);
+    this.ws.onclose = () => console.log('WebSocket закрыт');
   }
 
   handleWebSocketMessage(msg) {
@@ -549,25 +572,25 @@ class AppController {
 
       const remainFrames = msg.total_frames - msg.frame_idx;
       const remainSec = msg.fps > 0 ? (remainFrames / msg.fps) : 0;
-      this.progressEtaLabel.textContent = `ETA: ${Math.ceil(remainSec)}s remaining`;
-      this.monitorStatusTag.textContent = 'PROCESSING';
+      this.progressEtaLabel.textContent = `Осталось примерно: ${Math.ceil(remainSec)} сек`;
+      this.monitorStatusTag.textContent = 'ОБРАБОТКА';
     } else if (msg.event === 'completed') {
       this.progressFill.style.width = '100%';
-      this.progressPercentLabel.textContent = '100% (Complete)';
-      this.progressEtaLabel.textContent = 'Finished';
-      this.monitorStatusTag.textContent = 'COMPLETED';
+      this.progressPercentLabel.textContent = '100% (Завершено)';
+      this.progressEtaLabel.textContent = 'Готово';
+      this.monitorStatusTag.textContent = 'ЗАВЕРШЕНО';
       this.monitorStatusTag.className = 'badge-tag badge-info';
       this.monitorStatusTag.style.background = 'rgba(16, 185, 129, 0.2)';
       this.monitorStatusTag.style.color = 'var(--accent-emerald)';
 
-      ToastManager.show('Processing successfully completed!', 'success');
+      ToastManager.show('Обработка видео успешно завершена!', 'success');
       this.displayTaskResults(msg.task_id);
       this.fetchTaskHistory();
     } else if (msg.event === 'failed') {
-      this.monitorStatusTag.textContent = 'FAILED';
+      this.monitorStatusTag.textContent = 'ОШИБКА';
       this.monitorStatusTag.className = 'badge-tag badge-critical';
-      this.progressEtaLabel.textContent = `Error: ${msg.error || 'Failed'}`;
-      ToastManager.show(`Task failed: ${msg.error}`, 'error');
+      this.progressEtaLabel.textContent = `Ошибка: ${msg.error || 'Сбой'}`;
+      ToastManager.show(`Задача завершилась с ошибкой: ${msg.error}`, 'error');
       this.fetchTaskHistory();
     }
   }
@@ -592,7 +615,7 @@ class AppController {
       this.renderTrucksTable(data.truck_batches || []);
       this.renderAnomaliesTable(data.anomalies || [], taskId);
     } catch (e) {
-      console.error('Failed fetching analytics:', e);
+      console.error('Ошибка получения аналитики:', e);
     }
 
     this.loadCrossingsGallery(taskId);
@@ -612,7 +635,7 @@ class AppController {
       if (!crossings || crossings.length === 0) {
         this.crossingsGalleryGrid.innerHTML = `
           <div style="grid-column: 1 / -1; text-align: center; color: var(--text-muted); padding: 30px 0;">
-            Нет зафиксированных кадров переходов
+            Нет зафиксированных кадров подсчёта
           </div>
         `;
         return;
@@ -628,7 +651,7 @@ class AppController {
 
         return `
           <div class="crossing-card" onclick="window.videoPlayer.seekTo(${c.timestamp_sec})" title="Кликните, чтобы перейти на ${timeFmt}">
-            <img class="crossing-card-thumb" src="${c.image_url}" loading="lazy" alt="Crossing #${c.total_count}">
+            <img class="crossing-card-thumb" src="${c.image_url}" loading="lazy" alt="Кадр #${c.total_count}">
             <div class="crossing-card-body">
               <div class="crossing-card-header">
                 <span class="crossing-count-badge ${badgeClass}">${badgeSign}1 (Мешок #${c.total_count})</span>
@@ -643,7 +666,7 @@ class AppController {
         `;
       }).join('');
     } catch (e) {
-      console.error('Failed fetching crossings gallery:', e);
+      console.error('Ошибка загрузки галереи кадров:', e);
     }
   }
 
@@ -651,7 +674,7 @@ class AppController {
     if (!this.trucksTableBody) return;
     this.trucksTotalBadge.textContent = trucks.length;
     if (trucks.length === 0) {
-      this.trucksTableBody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: var(--text-muted);">No truck batch data</td></tr>`;
+      this.trucksTableBody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: var(--text-muted);">Нет данных о рейсах</td></tr>`;
       return;
     }
 
@@ -664,11 +687,11 @@ class AppController {
 
       return `
         <tr onclick="window.videoPlayer.seekTo(${t.start_time_sec})">
-          <td style="color: var(--accent-amber); font-weight: 700;">🚚 Truck #${t.truck_id}</td>
+          <td style="color: var(--accent-amber); font-weight: 700;">🚚 Машина #${t.truck_id}</td>
           <td style="color: var(--accent-cyan);">⏱ ${interval}</td>
-          <td>${t.duration_sec}s</td>
-          <td style="color: var(--accent-emerald); font-weight: 700;">${t.loaded_bags_count} bags</td>
-          <td style="color: ${t.stranded_on_belt_count > 0 ? 'var(--accent-rose)' : 'var(--text-muted)'};">${t.stranded_on_belt_count} on belt</td>
+          <td>${t.duration_sec} с</td>
+          <td style="color: var(--accent-emerald); font-weight: 700;">${t.loaded_bags_count} шт.</td>
+          <td style="color: ${t.stranded_on_belt_count > 0 ? 'var(--accent-rose)' : 'var(--text-muted)'};">${t.stranded_on_belt_count} на ленте</td>
         </tr>
       `;
     }).join('');
@@ -677,7 +700,7 @@ class AppController {
   renderAnomaliesTable(anomalies, taskId) {
     this.anomaliesTotalBadge.textContent = anomalies.length;
     if (anomalies.length === 0) {
-      this.anomaliesTableBody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: var(--text-muted);">No anomalies detected &bull; System Normal</td></tr>`;
+      this.anomaliesTableBody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: var(--text-muted);">Аномалий не обнаружено &bull; Штатная работа</td></tr>`;
       return;
     }
 
@@ -686,16 +709,18 @@ class AppController {
       const secs = (a.timestamp_sec % 60).toFixed(1);
       const timeFormatted = `${mins}:${secs < 10 ? '0' : ''}${secs}`;
       const sevClass = a.severity === 'critical' ? 'badge-critical' : (a.severity === 'warning' ? 'badge-warning' : 'badge-info');
+      const typeLabel = ANOMALY_TYPE_LABELS[a.type] || a.type;
+      const sevLabel = SEVERITY_LABELS[a.severity] || a.severity;
 
       return `
         <tr>
           <td style="color: var(--accent-cyan); font-weight: 600;" onclick="window.videoPlayer.seekTo(${a.timestamp_sec})">⏱ ${timeFormatted}</td>
-          <td onclick="window.videoPlayer.seekTo(${a.timestamp_sec})"><code>${a.type}</code></td>
-          <td onclick="window.videoPlayer.seekTo(${a.timestamp_sec})"><span class="badge-tag ${sevClass}">${a.severity}</span></td>
+          <td onclick="window.videoPlayer.seekTo(${a.timestamp_sec})"><code>${typeLabel}</code></td>
+          <td onclick="window.videoPlayer.seekTo(${a.timestamp_sec})"><span class="badge-tag ${sevClass}">${sevLabel}</span></td>
           <td onclick="window.videoPlayer.seekTo(${a.timestamp_sec})">${a.description}</td>
           <td>
-            <button class="btn btn-secondary btn-sm" onclick="event.stopPropagation(); window.app.sendToActiveLearning('${taskId}', ${idx}, this)" title="Extract keyframe and send to Label Studio">
-              🏷️ Label Studio
+            <button class="btn btn-secondary btn-sm" onclick="event.stopPropagation(); window.app.sendToActiveLearning('${taskId}', ${idx}, this)" title="Отправить кадр в очередь Label Studio">
+              🏷️ В Label Studio
             </button>
           </td>
         </tr>
@@ -706,7 +731,7 @@ class AppController {
   async sendToActiveLearning(taskId, anomalyIndex, btnElement) {
     if (!btnElement) return;
     btnElement.disabled = true;
-    btnElement.textContent = '⏳ Saving...';
+    btnElement.textContent = '⏳ Сохранение...';
 
     try {
       const res = await fetch(`/api/tasks/${taskId}/anomalies/${anomalyIndex}/feedback`, {
@@ -715,20 +740,20 @@ class AppController {
       const data = await res.json();
 
       if (res.ok) {
-        btnElement.textContent = '✓ Queued';
+        btnElement.textContent = '✓ В очереди';
         btnElement.style.borderColor = 'var(--accent-emerald)';
         btnElement.style.color = 'var(--accent-emerald)';
-        ToastManager.show(`Anomaly keyframe queued for Label Studio! (Queue: ${data.total_queued})`, 'success');
+        ToastManager.show(`Кадр с аномалией добавлен в очередь Label Studio! (Всего в очереди: ${data.total_queued})`, 'success');
         this.fetchActiveLearningQueue();
       } else {
         btnElement.disabled = false;
-        btnElement.textContent = '❌ Retry';
-        ToastManager.show(data.detail || 'Failed to queue sample', 'error');
+        btnElement.textContent = '❌ Повторить';
+        ToastManager.show(data.detail || 'Ошибка сохранения кадра', 'error');
       }
     } catch (e) {
       btnElement.disabled = false;
-      btnElement.textContent = '❌ Retry';
-      ToastManager.show(`Error: ${e.message}`, 'error');
+      btnElement.textContent = '❌ Повторить';
+      ToastManager.show(`Ошибка: ${e.message}`, 'error');
     }
   }
 
@@ -737,28 +762,30 @@ class AppController {
       const res = await fetch('/api/tasks');
       const tasks = await res.json();
       if (tasks.length === 0) {
-        this.historyTableBody.innerHTML = `<tr><td colspan="7" style="text-align: center; color: var(--text-muted);">No past tasks recorded</td></tr>`;
+        this.historyTableBody.innerHTML = `<tr><td colspan="7" style="text-align: center; color: var(--text-muted);">Нет сохранённых задач</td></tr>`;
         return;
       }
 
       this.historyTableBody.innerHTML = tasks.map((t) => {
         const createdDate = new Date(t.created_at).toLocaleTimeString();
+        const statusLabel = STATUS_LABELS[t.status] || t.status;
+        const statusClass = t.status === 'COMPLETED' ? 'badge-info' : (t.status === 'FAILED' ? 'badge-critical' : 'badge-warning');
         return `
           <tr>
             <td><code>${t.id.substring(0, 8)}</code></td>
             <td>${t.filename}</td>
-            <td><span class="badge-tag ${t.status === 'COMPLETED' ? 'badge-info' : (t.status === 'FAILED' ? 'badge-critical' : 'badge-warning')}">${t.status}</span></td>
+            <td><span class="badge-tag ${statusClass}">${statusLabel}</span></td>
             <td style="color: var(--accent-emerald); font-weight: 700;">${t.bag_count}</td>
             <td style="color: var(--accent-rose); font-weight: 700;">${t.anomalies_count}</td>
             <td>${createdDate}</td>
             <td>
-              ${t.status === 'COMPLETED' ? `<button class="btn btn-secondary" style="padding: 4px 10px; font-size: 0.75rem;" onclick="window.app.displayTaskResults('${t.id}')">View</button>` : '-'}
+              ${t.status === 'COMPLETED' ? `<button class="btn btn-secondary" style="padding: 4px 10px; font-size: 0.75rem;" onclick="window.app.displayTaskResults('${t.id}')">Открыть</button>` : '-'}
             </td>
           </tr>
         `;
       }).join('');
     } catch (e) {
-      console.error('Failed fetching task history:', e);
+      console.error('Ошибка загрузки истории задач:', e);
     }
   }
 
@@ -780,21 +807,21 @@ class AppController {
       const data = await res.json();
 
       this.benchPyFps.innerHTML = `${data.pytorch.fps.toFixed(1)} <span style="font-size: 1rem;">FPS</span>`;
-      this.benchPyP50.textContent = `${data.pytorch.p50_ms.toFixed(2)} ms`;
-      this.benchPyP95.textContent = `${data.pytorch.p95_ms.toFixed(2)} ms`;
+      this.benchPyP50.textContent = `${data.pytorch.p50_ms.toFixed(2)} мс`;
+      this.benchPyP95.textContent = `${data.pytorch.p95_ms.toFixed(2)} мс`;
 
       this.benchOrtFps.innerHTML = `${data.onnxruntime.fps.toFixed(1)} <span style="font-size: 1rem;">FPS</span>`;
-      this.benchOrtP50.textContent = `${data.onnxruntime.p50_ms.toFixed(2)} ms`;
-      this.benchOrtP95.textContent = `${data.onnxruntime.p95_ms.toFixed(2)} ms`;
+      this.benchOrtP50.textContent = `${data.onnxruntime.p50_ms.toFixed(2)} мс`;
+      this.benchOrtP95.textContent = `${data.onnxruntime.p95_ms.toFixed(2)} мс`;
 
       this.benchSpeedupVal.textContent = data.speedup_factor;
-      this.benchHwInfo.textContent = `Hardware: ${data.hardware.device.toUpperCase()} (${data.hardware.gpu_name || data.hardware.processor}) | Resolution: ${data.input_resolution}`;
+      this.benchHwInfo.textContent = `Оборудование: ${data.hardware.device.toUpperCase()} (${data.hardware.gpu_name || data.hardware.processor}) | Разрешение: ${data.input_resolution}`;
 
       this.benchmarkLoading.style.display = 'none';
       this.benchmarkResultsContent.style.display = 'block';
     } catch (e) {
       this.benchmarkLoading.style.display = 'none';
-      ToastManager.show(`Benchmark error: ${e.message}`, 'error');
+      ToastManager.show(`Ошибка бенчмарка: ${e.message}`, 'error');
     }
   }
 }
