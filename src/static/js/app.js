@@ -310,8 +310,8 @@ class AppController {
       this.coordEndVal.textContent = `(${end.x}, ${end.y})`;
     });
     // Set default coordinates display
-    this.coordStartVal.textContent = '(420, 160)';
-    this.coordEndVal.textContent = '(180, 340)';
+    this.coordStartVal.textContent = '(34, 317)';
+    this.coordEndVal.textContent = '(263, 314)';
   }
 
   bindEvents() {
@@ -384,8 +384,8 @@ class AppController {
     this.uploadSection.style.display = 'none';
     this.calibrationSection.style.display = 'block';
     
-    // Always default to calibrated conveyor line (420, 160) -> (180, 340)
-    this.calibrator.setCoordinates(420, 160, 180, 340);
+    // Always default to calibrated conveyor line (34, 317) -> (263, 314)
+    this.calibrator.setCoordinates(34, 317, 263, 314);
     ToastManager.show(`Extracting first video frame for calibration...`, 'info');
 
     // 1. First attempt: Server-side OpenCV keyframe extractor (100% reliable on all video codecs)
