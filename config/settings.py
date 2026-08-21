@@ -58,12 +58,12 @@ class Settings(BaseSettings):
     TRACK_BUFFER_FRAMES: int = 30
     MATCH_THRESH: float = 0.70
 
-    # Counting Line Geometry (Upper Conveyor Ramp near Truck Entrance)
-    # Virtual Counting Line Coordinates: 666, 470 -> 1100, 550 scaled to 640x360
-    LINE_START_X: int = 222
-    LINE_START_Y: int = 156
-    LINE_END_X: int = 366
-    LINE_END_Y: int = 183
+    # Counting Line Geometry (Lower Conveyor Belt near Exit / Drop zone)
+    # Virtual Counting Line Coordinates: 34, 317 -> 263, 314
+    LINE_START_X: int = 34
+    LINE_START_Y: int = 317
+    LINE_END_X: int = 263
+    LINE_END_Y: int = 314
     MIN_TRACK_AGE: int = 2  # Minimum frames tracked before count is eligible
 
     # Anomaly Detection Baseline & Thresholds

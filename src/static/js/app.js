@@ -29,10 +29,10 @@ class CanvasROICalibrator {
     this.ctx = canvas.getContext('2d');
     this.onCoordsChange = onCoordsChange;
 
-    // Default Calibrated Coordinates for Upper Conveyor Ramp (entrance tunnel) in 640x360 space
+    // Default Calibrated Coordinates in 640x360 space
     this.line = {
-      start: { x: 222, y: 156 },
-      end: { x: 366, y: 183 },
+      start: { x: 34, y: 317 },
+      end: { x: 263, y: 314 },
     };
 
     this.frameImage = null;
@@ -365,10 +365,10 @@ class AppController {
     });
 
     // Calibration Presets
-    this.presetDefault.addEventListener('click', () => this.calibrator.setCoordinates(222, 156, 366, 183));
-    this.presetHorizontal.addEventListener('click', () => this.calibrator.setCoordinates(420, 160, 180, 340));
+    this.presetDefault.addEventListener('click', () => this.calibrator.setCoordinates(34, 317, 263, 314));
+    this.presetHorizontal.addEventListener('click', () => this.calibrator.setCoordinates(222, 156, 366, 183));
     this.presetVertical.addEventListener('click', () => this.calibrator.setCoordinates(290, 80, 290, 260));
-    this.presetReset.addEventListener('click', () => this.calibrator.setCoordinates(222, 156, 366, 183));
+    this.presetReset.addEventListener('click', () => this.calibrator.setCoordinates(34, 317, 263, 314));
 
     // Benchmark Modal
     this.btnOpenBenchmark.addEventListener('click', () => this.openBenchmarkModal());

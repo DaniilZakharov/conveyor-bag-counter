@@ -12,10 +12,10 @@ services:
       - DEVICE=cuda  # Uses CUDA GPU if available, falls back gracefully to CPU
       - DEBUG=false
       - CONFIDENCE_THRESHOLD=0.40
-      - LINE_START_X=222
-      - LINE_START_Y=156
-      - LINE_END_X=366
-      - LINE_END_Y=183
+      - LINE_START_X=34
+      - LINE_START_Y=317
+      - LINE_END_X=263
+      - LINE_END_Y=314
     volumes:
       # Persistent host directories for uploads, outputs, and models
       - ./data/uploads:/app/data/uploads
