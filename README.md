@@ -215,7 +215,6 @@ src/
   static/                      # SPA веб-интерфейс (HTML/CSS/JS)
 scripts/                       # Подготовка датасета, обучение, A/B-валидация, бенчмарки
 tests/                         # 74 теста (pytest)
-docs/decisions.md              # Architecture Decision Records (ADR-001..007)
 ```
 
 ### Основные эндпоинты
@@ -233,8 +232,6 @@ uv run ruff format --check .
 uv run mypy src/ config/
 uv run pytest -q --tb=short
 ```
-
-Архитектурные решения зафиксированы в [`docs/decisions.md`](docs/decisions.md) (ADR-001..007).
 
 ---
 

@@ -48,9 +48,8 @@ debug_out/
 # Temporary logs
 *.log
 
-# Local AI agent instructions, templates, and personal notes
+# Local docs, AI agent instructions, templates, and personal notes
 .agents/
 AGENTS.md
-docs/ai/
-docs/interview_prep_cheatsheet.md
+docs/
 AI Agent Starter Kit/
