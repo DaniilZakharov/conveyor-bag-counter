@@ -2,6 +2,7 @@
 # Model: RTMDet-tiny (single-class: bag)
 
 _base_ = "mmdet::_base_/default_runtime.py"
+default_scope = "mmdet"
 
 # Model settings
 model = {
@@ -69,15 +70,37 @@ model = {
         "nms_pre": 1000,
         "min_bbox_size": 0,
         "score_thr": 0.05,
-        "nms": {"type": "nms", "iou_threshold": 0.45},
+        "nms": {"type": "nms", "iou_threshold": 0.35},
         "max_per_img": 100,
     },
 }
 
-# Dataset settings
+# Dataset settings (ADR-006 temporal split: train 0..418s, val 422..600s)
 dataset_type = "CocoDataset"
+data_root = "data/dataset/"
 classes = ("bag",)
 metainfo = {"classes": classes, "palette": [(220, 20, 60)]}
+
+train_pipeline = [
+    {"type": "LoadImageFromFile", "backend_args": None},
+    {"type": "LoadAnnotations", "with_bbox": True},
+    {"type": "RandomResize", "scale": (640, 640), "ratio_range": (0.75, 1.0), "keep_ratio": True},
+    {"type": "Pad", "size": (640, 640), "pad_val": {"img": (114, 114, 114)}},
+    {"type": "YOLOXHSVRandomAug"},
+    {"type": "RandomFlip", "prob": 0.5},
+    {"type": "PackDetInputs"},
+]
+
+val_pipeline = [
+    {"type": "LoadImageFromFile", "backend_args": None},
+    {"type": "Resize", "scale": (640, 640), "keep_ratio": True},
+    {"type": "Pad", "size": (640, 640), "pad_val": {"img": (114, 114, 114)}},
+    {"type": "LoadAnnotations", "with_bbox": True},
+    {
+        "type": "PackDetInputs",
+        "meta_keys": ("img_id", "img_path", "ori_shape", "img_shape", "scale_factor"),
+    },
+]
 
 test_pipeline = [
     {"type": "LoadImageFromFile", "backend_args": None},
@@ -88,3 +111,94 @@ test_pipeline = [
         "meta_keys": ("img_id", "img_path", "ori_shape", "img_shape", "scale_factor"),
     },
 ]
+
+train_dataloader = {
+    "batch_size": 8,
+    "num_workers": 0,
+    "persistent_workers": False,
+    "sampler": {"type": "DefaultSampler", "shuffle": True},
+    "batch_sampler": None,
+    "dataset": {
+        "type": dataset_type,
+        "data_root": data_root,
+        "metainfo": metainfo,
+        "ann_file": "annotations/train_clean.json",
+        "data_prefix": {"img": "images/train/"},
+        # Retain curated empty hard-negative frames so the detector suppresses belt glare.
+        "filter_cfg": {"filter_empty_gt": False, "min_size": 8},
+        "pipeline": train_pipeline,
+    },
+}
+
+val_dataloader = {
+    "batch_size": 8,
+    "num_workers": 0,
+    "persistent_workers": False,
+    "drop_last": False,
+    "sampler": {"type": "DefaultSampler", "shuffle": False},
+    "dataset": {
+        "type": dataset_type,
+        "data_root": data_root,
+        "metainfo": metainfo,
+        "ann_file": "annotations/val_clean.json",
+        "data_prefix": {"img": "images/val/"},
+        "test_mode": True,
+        "pipeline": val_pipeline,
+    },
+}
+
+test_dataloader = val_dataloader
+
+val_evaluator = {
+    "type": "CocoMetric",
+    "ann_file": data_root + "annotations/val_clean.json",
+    "metric": "bbox",
+    "format_only": False,
+}
+
+test_evaluator = val_evaluator
+
+# Fine-tuning schedule from COCO-pretrained RTMDet-tiny weights
+load_from = "https://download.openmmlab.com/mmdetection/v3.0/rtmdet/rtmdet_tiny_8xb32-300e_coco/rtmdet_tiny_8xb32-300e_coco_20220902_112414-78e30dcc.pth"
+
+max_epochs = 60
+train_cfg = {"type": "EpochBasedTrainLoop", "max_epochs": max_epochs, "val_interval": 5}
+val_cfg = {"type": "ValLoop"}
+test_cfg = {"type": "TestLoop"}
+
+optim_wrapper = {
+    "type": "AmpOptimWrapper",
+    "optimizer": {"type": "AdamW", "lr": 0.001, "weight_decay": 0.05},
+    "paramwise_cfg": {"norm_decay_mult": 0, "bias_decay_mult": 0, "bypass_duplicate": True},
+    "clip_grad": {"max_norm": 10.0, "norm_type": 2},
+}
+
+param_scheduler = [
+    {"type": "LinearLR", "start_factor": 1e-4, "by_epoch": True, "begin": 0, "end": 5},
+    {
+        "type": "CosineAnnealingLR",
+        "eta_min": 5e-5,
+        "begin": 5,
+        "end": max_epochs,
+        "T_max": max_epochs - 5,
+        "by_epoch": True,
+        "convert_to_iter_based": True,
+    },
+]
+
+default_hooks = {
+    "timer": {"type": "IterTimerHook"},
+    "logger": {"type": "LoggerHook", "interval": 10},
+    "param_scheduler": {"type": "ParamSchedulerHook"},
+    "checkpoint": {
+        "type": "CheckpointHook",
+        "interval": 10,
+        "max_keep_ckpts": 2,
+        "save_best": "coco/bbox_mAP_50",
+        "rule": "greater",
+    },
+    "sampler_seed": {"type": "DistSamplerSeedHook"},
+}
+
+randomness = {"seed": 42, "deterministic": False}
+work_dir = "work_dirs/rtmdet_tiny_bag"

@@ -1,4 +1,4 @@
-"""FastAPI Application entrypoint with lifecycle management, WebSockets, and static UI."""
+"""FastAPI application entrypoint with lifecycle management, WebSockets, and static UI."""
 
 import asyncio
 import logging
@@ -27,50 +27,48 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-    """Application lifespan context: database init, watchdog, background workers."""
+    """Initialize SQLite, recover orphaned tasks, and manage background worker lifecycle."""
     settings = get_settings()
     setup_logging(debug=settings.DEBUG)
     logger.info("Starting %s v%s...", settings.APP_NAME, settings.APP_VERSION)
 
-    # 1. Initialize SQLite Database
-    db = get_db()
-    await db.init_db()
-
-    # 2. Run Watchdog for recovering orphaned tasks
+    await get_db().init_db()
     recovered = await run_startup_watchdog()
-    if recovered > 0:
+    if recovered:
         logger.info("Watchdog recovered %d orphaned tasks.", recovered)
 
-    # 3. Start Background Worker Process
     queue = get_task_queue()
-    ws_manager = get_ws_manager()
-    queue.ws_broadcast_callback = ws_manager.broadcast_task_update
+    queue.ws_broadcast_callback = get_ws_manager().broadcast_task_update
     queue.start()
-
-    # 4. Start Async Result Consumer
     listener_task = asyncio.create_task(queue.start_result_listener())
 
     yield
 
-    # Shutdown
     logger.info("Shutting down background workers...")
     listener_task.cancel()
     queue.stop()
     logger.info("Application shutdown complete.")
 
 
-def create_app() -> FastAPI:
-    """Factory creating and configuring the FastAPI instance."""
-    settings = get_settings()
+async def _serve_websocket(websocket: WebSocket, task_id: str | None) -> None:
+    ws_manager = get_ws_manager()
+    await ws_manager.connect(websocket, task_id=task_id)
+    try:
+        while True:
+            await websocket.receive_text()
+    except (WebSocketDisconnect, Exception):
+        ws_manager.disconnect(websocket, task_id=task_id)
 
+
+def create_app() -> FastAPI:
+    """Create and configure the FastAPI application instance."""
+    settings = get_settings()
     app = FastAPI(
         title=settings.APP_NAME,
         version=settings.APP_VERSION,
         description="Industrial Conveyor Bag Counting and Anomaly Monitoring System",
         lifespan=lifespan,
     )
-
-    # CORS Middleware
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -78,39 +76,17 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    for router in (tasks_router, analytics_router, system_router):
+        app.include_router(router)
 
-    # Include API Routers
-    app.include_router(tasks_router)
-    app.include_router(analytics_router)
-    app.include_router(system_router)
-
-    # WebSocket Endpoints
     @app.websocket("/ws/tasks/{task_id}")
     async def websocket_task_endpoint(websocket: WebSocket, task_id: str) -> None:
-        ws_manager = get_ws_manager()
-        await ws_manager.connect(websocket, task_id=task_id)
-        try:
-            while True:
-                # Keep connection alive
-                await websocket.receive_text()
-        except WebSocketDisconnect:
-            ws_manager.disconnect(websocket, task_id=task_id)
-        except Exception:
-            ws_manager.disconnect(websocket, task_id=task_id)
+        await _serve_websocket(websocket, task_id)
 
     @app.websocket("/ws/dashboard")
     async def websocket_dashboard_endpoint(websocket: WebSocket) -> None:
-        ws_manager = get_ws_manager()
-        await ws_manager.connect(websocket, task_id=None)
-        try:
-            while True:
-                await websocket.receive_text()
-        except WebSocketDisconnect:
-            ws_manager.disconnect(websocket, task_id=None)
-        except Exception:
-            ws_manager.disconnect(websocket, task_id=None)
+        await _serve_websocket(websocket, None)
 
-    # Healthcheck endpoint
     @app.get("/health", tags=["Health"], summary="Health check endpoint")
     async def healthcheck() -> dict[str, Any]:
         return {
@@ -118,9 +94,9 @@ def create_app() -> FastAPI:
             "app_name": settings.APP_NAME,
             "version": settings.APP_VERSION,
             "device": settings.resolved_device,
+            "detector_backend": settings.resolved_detector_backend,
         }
 
-    # Static UI Mounting
     static_dir = Path(__file__).resolve().parent.parent / "static"
     static_dir.mkdir(parents=True, exist_ok=True)
 
@@ -132,7 +108,6 @@ def create_app() -> FastAPI:
         return JSONResponse({"message": "Conveyor Bag Counter API is online"})  # type: ignore[return-value]
 
     app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
-
     return app
 
 

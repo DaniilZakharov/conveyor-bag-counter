@@ -1,0 +1,17 @@
+# Optional NVIDIA GPU override (CUDA 12.4 + cuDNN runtime + onnxruntime-gpu):
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up --build
+services:
+  conveyor-counter:
+    build:
+      target: runtime-gpu
+    image: conveyor-bag-counter:gpu
+    environment:
+      - DEVICE=cuda
+      - DETECTOR_BACKEND=onnx
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

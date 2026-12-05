@@ -20,12 +20,22 @@ const SEVERITY_LABELS = {
 };
 
 const STATUS_LABELS = {
+  QUEUED: 'В ОЧЕРЕДИ',
   PENDING: 'В ОЧЕРЕДИ',
   UPLOADING: 'ЗАГРУЗКА',
   PROCESSING: 'ОБРАБОТКА',
   COMPLETED: 'ЗАВЕРШЕНО',
   FAILED: 'ОШИБКА',
 };
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 class ToastManager {
   static show(message, type = 'info') {
@@ -35,7 +45,7 @@ class ToastManager {
     const toast = document.createElement('div');
     toast.className = `toast ${type}`;
     const icon = type === 'success' ? '✅' : (type === 'error' ? '❌' : 'ℹ️');
-    toast.innerHTML = `<span>${icon}</span> <span>${message}</span>`;
+    toast.innerHTML = `<span>${icon}</span> <span>${escapeHtml(message)}</span>`;
 
     container.appendChild(toast);
     setTimeout(() => {
@@ -402,16 +412,88 @@ class AppController {
     });
   }
 
+  async extractClientPreviewFrame(file) {
+    return new Promise((resolve, reject) => {
+      const objectUrl = URL.createObjectURL(file);
+      const tempVideo = document.createElement('video');
+      tempVideo.preload = 'auto';
+      tempVideo.muted = true;
+      tempVideo.playsInline = true;
+      tempVideo.src = objectUrl;
+
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        tempVideo.pause();
+        tempVideo.removeAttribute('src');
+        tempVideo.load();
+        URL.revokeObjectURL(objectUrl);
+      };
+
+      const fail = (reason) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error(reason));
+      };
+
+      const timer = setTimeout(() => fail('Client preview timeout'), 2500);
+
+      tempVideo.onerror = () => fail('Browser cannot decode this video codec');
+      tempVideo.onloadeddata = () => {
+        const targetSec = Number.isFinite(tempVideo.duration) && tempVideo.duration > 1.0 ? 0.5 : 0.0;
+        if (targetSec > 0) {
+          tempVideo.currentTime = targetSec;
+        } else {
+          tempVideo.onseeked();
+        }
+      };
+
+      tempVideo.onseeked = () => {
+        if (settled) return;
+        if (!tempVideo.videoWidth || !tempVideo.videoHeight) {
+          fail('Empty video dimensions');
+          return;
+        }
+        const offscreen = document.createElement('canvas');
+        offscreen.width = this.roiCanvas.width;
+        offscreen.height = this.roiCanvas.height;
+        const octx = offscreen.getContext('2d');
+        octx.drawImage(tempVideo, 0, 0, offscreen.width, offscreen.height);
+
+        const img = new Image();
+        img.onload = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(img);
+        };
+        img.onerror = () => fail('Failed to render preview frame');
+        img.src = offscreen.toDataURL('image/jpeg', 0.9);
+      };
+      tempVideo.load();
+    });
+  }
+
   async onVideoFileSelected(file) {
     this.selectedVideoFile = file;
     this.uploadSection.style.display = 'none';
     this.calibrationSection.style.display = 'block';
-    
-    // Всегда устанавливаем калиброванную линию (34, 317) -> (263, 314)
-    this.calibrator.setCoordinates(34, 317, 263, 314);
-    ToastManager.show(`Извлечение первого кадра для калибровки...`, 'info');
 
-    // 1. Первая попытка: серверный экстрактор первого кадра через OpenCV (100% совместимость)
+    this.calibrator.setCoordinates(34, 317, 263, 314);
+    ToastManager.show('Извлечение первого кадра для калибровки...', 'info');
+
+    // 1. Клиентское извлечение через HTML5 video (без повторной загрузки файла на сервер)
+    try {
+      const clientImg = await this.extractClientPreviewFrame(file);
+      this.calibrator.setFrameImage(clientImg);
+      ToastManager.show('Кадр загружен. Настройте линию и нажмите «Запустить обработку»!', 'success');
+      return;
+    } catch (e) {
+      console.warn('Клиентское декодирование недоступно, fallback на серверный /preview-frame:', e);
+    }
+
+    // 2. Fallback: серверный экстрактор через OpenCV (для AVI/MKV и неподдерживаемых браузером кодеков)
     const formData = new FormData();
     formData.append('file', file);
 
@@ -423,45 +505,21 @@ class AppController {
 
       if (res.ok) {
         const blob = await res.blob();
+        const blobUrl = URL.createObjectURL(blob);
         const img = new Image();
         img.onload = () => {
           this.calibrator.setFrameImage(img);
-          ToastManager.show(`Кадр загружен. Настройте линию и нажмите «Запустить обработку»!`, 'success');
+          URL.revokeObjectURL(blobUrl);
+          ToastManager.show('Кадр загружен. Настройте линию и нажмите «Запустить обработку»!', 'success');
         };
-        img.src = URL.createObjectURL(blob);
-        return;
+        img.src = blobUrl;
+      } else {
+        const err = await res.json().catch(() => ({}));
+        ToastManager.show(err.detail || 'Не удалось извлечь кадр превью', 'error');
       }
-    } catch (e) {
-      console.warn('Серверный экстрактор недоступен, fallback на HTML5 video:', e);
-    }
-
-    // 2. Fallback: клиентское извлечение через HTML5 video canvas
-    try {
-      const tempVideo = document.createElement('video');
-      tempVideo.preload = 'auto';
-      tempVideo.src = URL.createObjectURL(file);
-      tempVideo.muted = true;
-      tempVideo.playsInline = true;
-
-      tempVideo.onloadeddata = () => {
-        tempVideo.currentTime = 0.5;
-      };
-
-      tempVideo.onseeked = () => {
-        const offscreen = document.createElement('canvas');
-        offscreen.width = 640;
-        offscreen.height = 360;
-        const octx = offscreen.getContext('2d');
-        octx.drawImage(tempVideo, 0, 0, 640, 360);
-        const img = new Image();
-        img.onload = () => {
-          this.calibrator.setFrameImage(img);
-        };
-        img.src = offscreen.toDataURL();
-      };
-      tempVideo.load();
     } catch (err) {
-      console.error('Ошибка клиентского извлечения кадра:', err);
+      console.error('Ошибка серверного извлечения кадра:', err);
+      ToastManager.show('Не удалось извлечь кадр превью', 'error');
     }
   }
 
@@ -498,6 +556,8 @@ class AppController {
       formData.append('line_start_y', lineCoords.startY);
       formData.append('line_end_x', lineCoords.endX);
       formData.append('line_end_y', lineCoords.endY);
+      formData.append('line_ref_width', this.roiCanvas.width);
+      formData.append('line_ref_height', this.roiCanvas.height);
     }
 
     this.calibrationSection.style.display = 'none';
@@ -566,7 +626,7 @@ class AppController {
       this.progressFill.style.width = `${percent.toFixed(1)}%`;
       this.progressPercentLabel.textContent = `${percent.toFixed(1)}%`;
       this.kpiBagCount.textContent = msg.bag_count;
-      this.kpiAnomaliesCount.textContent = (msg.anomalies || []).length;
+      this.kpiAnomaliesCount.textContent = msg.total_anomalies_count ?? (msg.anomalies || []).length;
       this.kpiFps.innerHTML = `${msg.fps.toFixed(1)} <span style="font-size: 1rem; color: var(--text-secondary);">FPS</span>`;
       this.kpiFrames.textContent = `${msg.frame_idx} / ${msg.total_frames}`;
 
@@ -717,7 +777,7 @@ class AppController {
           <td style="color: var(--accent-cyan); font-weight: 600;" onclick="window.videoPlayer.seekTo(${a.timestamp_sec})">⏱ ${timeFormatted}</td>
           <td onclick="window.videoPlayer.seekTo(${a.timestamp_sec})"><code>${typeLabel}</code></td>
           <td onclick="window.videoPlayer.seekTo(${a.timestamp_sec})"><span class="badge-tag ${sevClass}">${sevLabel}</span></td>
-          <td onclick="window.videoPlayer.seekTo(${a.timestamp_sec})">${a.description}</td>
+          <td onclick="window.videoPlayer.seekTo(${a.timestamp_sec})">${escapeHtml(a.description)}</td>
           <td>
             <button class="btn btn-secondary btn-sm" onclick="event.stopPropagation(); window.app.sendToActiveLearning('${taskId}', ${idx}, this)" title="Отправить кадр в очередь Label Studio">
               🏷️ В Label Studio
@@ -773,7 +833,7 @@ class AppController {
         return `
           <tr>
             <td><code>${t.id.substring(0, 8)}</code></td>
-            <td>${t.filename}</td>
+            <td>${escapeHtml(t.filename)}</td>
             <td><span class="badge-tag ${statusClass}">${statusLabel}</span></td>
             <td style="color: var(--accent-emerald); font-weight: 700;">${t.bag_count}</td>
             <td style="color: var(--accent-rose); font-weight: 700;">${t.anomalies_count}</td>
@@ -806,16 +866,57 @@ class AppController {
       const res = await fetch('/api/system/benchmark');
       const data = await res.json();
 
-      this.benchPyFps.innerHTML = `${data.pytorch.fps.toFixed(1)} <span style="font-size: 1rem;">FPS</span>`;
-      this.benchPyP50.textContent = `${data.pytorch.p50_ms.toFixed(2)} мс`;
-      this.benchPyP95.textContent = `${data.pytorch.p95_ms.toFixed(2)} мс`;
+      const hasPyTorch = Boolean(data.pytorch && data.pytorch.available);
+      const hasOrt = Boolean(data.onnxruntime && data.onnxruntime.available);
+      const primaryProvider = (hasOrt && data.onnxruntime.providers && data.onnxruntime.providers.length)
+        ? data.onnxruntime.providers[0]
+        : 'N/A';
 
-      this.benchOrtFps.innerHTML = `${data.onnxruntime.fps.toFixed(1)} <span style="font-size: 1rem;">FPS</span>`;
-      this.benchOrtP50.textContent = `${data.onnxruntime.p50_ms.toFixed(2)} мс`;
-      this.benchOrtP95.textContent = `${data.onnxruntime.p95_ms.toFixed(2)} мс`;
+      const pyTitle = document.getElementById('bench-py-title');
+      const pyStat1 = document.getElementById('bench-py-stat-1');
+      const pyStat2 = document.getElementById('bench-py-stat-2');
 
-      this.benchSpeedupVal.textContent = data.speedup_factor;
-      this.benchHwInfo.textContent = `Оборудование: ${data.hardware.device.toUpperCase()} (${data.hardware.gpu_name || data.hardware.processor}) | Разрешение: ${data.input_resolution}`;
+      if (hasPyTorch) {
+        if (pyTitle) pyTitle.textContent = 'PyTorch (Базовый)';
+        this.benchPyFps.innerHTML = `${data.pytorch.fps.toFixed(1)} <span style="font-size: 1rem;">FPS</span>`;
+        if (pyStat1) pyStat1.innerHTML = `Задержка (p50): <b>${data.pytorch.p50_ms.toFixed(2)} мс</b>`;
+        if (pyStat2) pyStat2.innerHTML = `Задержка (p95): <b>${data.pytorch.p95_ms.toFixed(2)} мс</b>`;
+      } else {
+        if (pyTitle) pyTitle.textContent = 'Production Runtime';
+        this.benchPyFps.innerHTML = '<span style="font-size: 1.05rem;">ONNX-only</span>';
+        if (pyStat1) {
+          pyStat1.innerHTML = `Модель: <b>${hasOrt ? `${data.onnxruntime.model_size_mb} МБ (ONNX)` : '—'}</b>`;
+        }
+        if (pyStat2) {
+          pyStat2.innerHTML = `Провайдер: <b>${escapeHtml(primaryProvider)}</b>`;
+        }
+      }
+
+      if (hasOrt) {
+        this.benchOrtFps.innerHTML = `${data.onnxruntime.fps.toFixed(1)} <span style="font-size: 1rem;">FPS</span>`;
+        this.benchOrtP50.textContent = `${data.onnxruntime.p50_ms.toFixed(2)} мс`;
+        this.benchOrtP95.textContent = `${data.onnxruntime.p95_ms.toFixed(2)} мс`;
+      } else {
+        this.benchOrtFps.textContent = 'Н/Д';
+        this.benchOrtP50.textContent = '—';
+        this.benchOrtP95.textContent = '—';
+      }
+
+      const bannerEl = document.getElementById('bench-speedup-banner');
+      if (hasPyTorch && hasOrt && data.speedup_factor && data.speedup_factor !== 'N/A') {
+        if (bannerEl) {
+          bannerEl.innerHTML = `Фактор ускорения: <b id="bench-speedup-val">${escapeHtml(data.speedup_factor)}</b> прирост производительности`;
+        }
+      } else if (hasOrt && bannerEl) {
+        bannerEl.innerHTML = `Production ONNX-only (${escapeHtml(primaryProvider)}): <b>${data.onnxruntime.fps.toFixed(1)} FPS</b> &bull; mean ${data.onnxruntime.mean_ms.toFixed(2)} мс &bull; p99 ${data.onnxruntime.p99_ms.toFixed(2)} мс`;
+      } else if (bannerEl) {
+        bannerEl.textContent = 'ONNX Runtime недоступен';
+      }
+
+      const providers = (hasOrt && data.onnxruntime.providers && data.onnxruntime.providers.length)
+        ? ` | ORT: ${data.onnxruntime.providers.join(', ')}`
+        : '';
+      this.benchHwInfo.textContent = `Оборудование: ${data.hardware.device.toUpperCase()} (${data.hardware.gpu_name && data.hardware.gpu_name !== 'N/A' ? data.hardware.gpu_name : data.hardware.processor}) | Разрешение: ${data.input_resolution}${providers}`;
 
       this.benchmarkLoading.style.display = 'none';
       this.benchmarkResultsContent.style.display = 'block';

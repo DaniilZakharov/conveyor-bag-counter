@@ -2,10 +2,13 @@
 
 from typing import Any
 
-import numpy as np
-
-from src.cv.anomalies.base import AnomalyEvent, AnomalySeverity, AnomalyType
-from src.cv.base import BaseAnomalyDetector, Detection, Track
+from src.cv.anomalies.base import (
+    AnomalyEvent,
+    AnomalySeverity,
+    AnomalyType,
+    find_stale_track_ids,
+)
+from src.cv.base import BaseAnomalyDetector, Detection, Frame, Track
 
 
 class ConfidenceDipAnomalyDetector(BaseAnomalyDetector):
@@ -14,6 +17,7 @@ class ConfidenceDipAnomalyDetector(BaseAnomalyDetector):
     def __init__(self, confidence_dip_threshold: float = 0.30) -> None:
         self.confidence_dip_threshold = confidence_dip_threshold
         self.reported_tracks: set[int] = set()
+        self._last_seen_frame: dict[int, int] = {}
 
     def name(self) -> str:
         return "Confidence Dip Detector"
@@ -24,12 +28,16 @@ class ConfidenceDipAnomalyDetector(BaseAnomalyDetector):
         timestamp: float,
         detections: list[Detection],
         tracks: list[Track],
-        frame: np.ndarray,
+        frame: Frame,
+        alive_track_ids: set[int] | None = None,
         **kwargs: object,
     ) -> list[dict[str, Any]]:
         events: list[dict[str, Any]] = []
         active_ids = {t.track_id for t in tracks}
-        self.reported_tracks.intersection_update(active_ids)
+        stale_ids = find_stale_track_ids(
+            self.reported_tracks, active_ids, frame_idx, self._last_seen_frame, alive_track_ids
+        )
+        self.reported_tracks.difference_update(stale_ids)
 
         for track in tracks:
             if track.age < 5 or track.track_id in self.reported_tracks:
@@ -53,3 +61,4 @@ class ConfidenceDipAnomalyDetector(BaseAnomalyDetector):
 
     def reset(self) -> None:
         self.reported_tracks.clear()
+        self._last_seen_frame.clear()

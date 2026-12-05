@@ -4,6 +4,7 @@ Uses a sliding window of per-frame median velocities and a hysteresis threshold 
 detect FORWARD / REVERSE / IDLE conveyor state from pure CV signals — no external sensors needed.
 """
 
+import math
 from collections import deque
 from statistics import median
 from typing import Literal
@@ -14,8 +15,13 @@ ConveyorState = Literal["FORWARD", "REVERSE", "IDLE"]
 
 # Minimum number of tracks with enough history to make a reliable direction estimate
 _MIN_TRACKS_FOR_ESTIMATE = 1
-# Minimum displacement (pixels) per velocity sample — filters near-stationary bags
-_MIN_VELOCITY_DISPLACEMENT_PX = 1.0
+# Minimum displacement (pixels) per velocity sample — filters near-stationary jitter
+_MIN_VELOCITY_DISPLACEMENT_PX = 0.7
+# Minimum cosine alignment with the calibrated flow axis (~53 deg cone) to cast a vote
+_MIN_AXIS_ALIGNMENT_COS = 0.60
+# Frames of clear forward motion needed to lock the true belt flow axis
+_FLOW_CALIBRATION_SAMPLES = 15
+_REF_DIAG = math.hypot(640.0, 360.0)
 # Sliding window size (frames) for state voting
 _WINDOW_SIZE = 8
 # How many frames in a row a new state must dominate before we commit to it (hysteresis)
@@ -25,8 +31,11 @@ _HYSTERESIS_FRAMES = 3
 class ConveyorStateDetector:
     """Infers global conveyor belt direction from the median velocity of active tracks.
 
-    Forward direction is defined as bags moving UP and RIGHT on the image plane
-    (dx > 0, dy < 0 in image coordinates).  Reverse is the opposite.
+    Direction is evaluated by projecting the median track velocity onto a unit forward
+    axis. When configured via :meth:`set_line_normal`, the detector starts with the
+    counting line normal and automatically refines the true belt axis from the first
+    moving tracks in the forward half-plane, supporting diagonal, horizontal, and
+    vertical conveyors without hardcoded image axes.
 
     Uses a sliding vote window and hysteresis so that a single noisy frame cannot
     flip the state — this prevents phantom count increments/decrements.
@@ -42,14 +51,18 @@ class ConveyorStateDetector:
         """Initialise the state detector.
 
         Args:
-            forward_dx_sign: Expected sign of median dx when conveyor is FORWARD (+1 = rightward).
-            forward_dy_sign: Expected sign of median dy when conveyor is FORWARD (-1 = upward).
+            forward_dx_sign: X component of expected forward conveyor direction vector.
+            forward_dy_sign: Y component of expected forward conveyor direction vector.
             hysteresis_frames: Frames of consistent evidence required to change state.
             window_size: Rolling window of frame-level state votes.
         """
-        # +1 = positive expected direction component, -1 = negative
-        self._fwd_dx_sign = forward_dx_sign
-        self._fwd_dy_sign = forward_dy_sign
+        self._fwd_unit: tuple[float, float] = (0.0, -1.0)
+        self._line_normal: tuple[float, float] | None = None
+        self._flow_vx: list[float] = []
+        self._flow_vy: list[float] = []
+        self._axis_calibrated: bool = True
+        self._dist_scale: float = 1.0
+        self.set_forward_direction(forward_dx_sign, forward_dy_sign)
         self._hysteresis = hysteresis_frames
 
         # Sliding window of frame votes: "FORWARD" | "REVERSE" | "IDLE"
@@ -59,6 +72,40 @@ class ConveyorStateDetector:
         self._committed_state: ConveyorState = "FORWARD"
         self._pending_state: ConveyorState = "FORWARD"
         self._pending_count: int = 0
+
+    def set_forward_direction(self, dx: float, dy: float) -> None:
+        """Explicitly lock the expected forward flow vector (disables auto-calibration)."""
+        norm = math.hypot(dx, dy)
+        if norm > 1e-6:
+            self._fwd_unit = (dx / norm, dy / norm)
+            self._line_normal = None
+            self._axis_calibrated = True
+
+    def set_line_normal(self, nx: float, ny: float) -> None:
+        """Set counting line forward normal and enable flow-axis auto-calibration."""
+        norm = math.hypot(nx, ny)
+        if norm > 1e-6:
+            unit = (nx / norm, ny / norm)
+            self._line_normal = unit
+            self._fwd_unit = unit
+            self._flow_vx.clear()
+            self._flow_vy.clear()
+            self._axis_calibrated = False
+
+    def configure_frame_size(self, height: int, width: int) -> None:
+        """Scale velocity noise threshold proportionally to video resolution."""
+        if height > 0 and width > 0:
+            self._dist_scale = math.hypot(float(width), float(height)) / _REF_DIAG
+
+    @property
+    def forward_direction(self) -> tuple[float, float]:
+        """Current unit forward flow direction vector."""
+        return self._fwd_unit
+
+    @property
+    def is_axis_calibrated(self) -> bool:
+        """Return True once the belt flow axis is locked (explicit or auto-calibrated)."""
+        return self._axis_calibrated
 
     @property
     def state(self) -> ConveyorState:
@@ -85,7 +132,7 @@ class ConveyorStateDetector:
 
     def _estimate_frame_state(self, tracks: list[Track]) -> ConveyorState:
         """Compute a single-frame direction vote from track velocities."""
-        # Collect velocity vectors from tracks with sufficient history
+        min_vel = _MIN_VELOCITY_DISPLACEMENT_PX * self._dist_scale
         vx_list: list[float] = []
         vy_list: list[float] = []
 
@@ -93,29 +140,45 @@ class ConveyorStateDetector:
             if t.age < 3:
                 continue
             dx, dy = t.velocity_vector
-            displacement = (dx * dx + dy * dy) ** 0.5
-            if displacement < _MIN_VELOCITY_DISPLACEMENT_PX:
+            displacement = math.hypot(dx, dy)
+            if displacement < min_vel:
                 continue
             vx_list.append(dx)
             vy_list.append(dy)
 
         if len(vx_list) < _MIN_TRACKS_FOR_ESTIMATE:
-            # Not enough data — return last known committed state (no change)
-            return self._committed_state
+            # No moving tracks (belt is empty or all bags are stationary) -> vote IDLE
+            return "IDLE"
 
         med_vx = median(vx_list)
         med_vy = median(vy_list)
+        med_speed = math.hypot(med_vx, med_vy)
+        if med_speed < 1e-6:
+            return self._majority_from_window()
 
-        # Both components must agree with the expected forward direction
-        # to call FORWARD; both opposite → REVERSE; otherwise IDLE/ambiguous
-        dx_forward = (med_vx * self._fwd_dx_sign) > 0
-        dy_forward = (med_vy * self._fwd_dy_sign) > 0
+        if (
+            not self._axis_calibrated
+            and self._line_normal is not None
+            and med_speed >= 2.0 * self._dist_scale
+        ):
+            nx, ny = self._line_normal
+            if (med_vx * nx + med_vy * ny) > 0.0:
+                self._flow_vx.append(med_vx / med_speed)
+                self._flow_vy.append(med_vy / med_speed)
+                if len(self._flow_vx) >= _FLOW_CALIBRATION_SAMPLES:
+                    ax, ay = median(self._flow_vx), median(self._flow_vy)
+                    an = math.hypot(ax, ay)
+                    if an > 1e-6:
+                        self._fwd_unit = (ax / an, ay / an)
+                        self._axis_calibrated = True
 
-        if dx_forward and dy_forward:
+        ux, uy = self._fwd_unit
+        cos_align = (med_vx * ux + med_vy * uy) / med_speed
+        if cos_align >= _MIN_AXIS_ALIGNMENT_COS:
             return "FORWARD"
-        if not dx_forward and not dy_forward:
+        if cos_align <= -_MIN_AXIS_ALIGNMENT_COS:
             return "REVERSE"
-        # Mixed signals — keep the window-level majority
+        # Nearly perpendicular / ambiguous — keep the window-level majority
         return self._majority_from_window()
 
     def _majority_from_window(self) -> ConveyorState:
@@ -147,8 +210,13 @@ class ConveyorStateDetector:
             self._pending_count = 1
 
     def reset(self) -> None:
-        """Reset state machine to initial FORWARD assumption."""
+        """Reset state machine and flow-axis calibration to initial FORWARD assumption."""
         self._vote_window.clear()
         self._committed_state = "FORWARD"
         self._pending_state = "FORWARD"
         self._pending_count = 0
+        if self._line_normal is not None:
+            self._fwd_unit = self._line_normal
+            self._flow_vx.clear()
+            self._flow_vy.clear()
+            self._axis_calibrated = False

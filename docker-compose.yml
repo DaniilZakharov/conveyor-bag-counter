@@ -3,35 +3,35 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      target: runtime-cpu
+    image: conveyor-bag-counter:latest
     container_name: conveyor_bag_counter
     restart: unless-stopped
     ports:
       - "8000:8000"
     environment:
       - APP_NAME=Conveyor Bag Counter
-      - DEVICE=cuda  # Uses CUDA GPU if available, falls back gracefully to CPU
+      - DEVICE=auto
+      - DETECTOR_BACKEND=onnx
+      - MODEL_ONNX_PATH=/app/models/rtmdet_tiny_bag.onnx
       - DEBUG=false
+      - DB_PATH=/app/data/db/tasks.db
       - CONFIDENCE_THRESHOLD=0.40
       - LINE_START_X=34
       - LINE_START_Y=317
       - LINE_END_X=263
       - LINE_END_Y=314
     volumes:
-      # Persistent host directories for uploads, outputs, and models
+      # Persistent host directories for uploads, outputs, SQLite DB, and active learning queue.
+      # The bundled ONNX model lives at /app/models/rtmdet_tiny_bag.onnx inside the image;
+      # to override with a custom model, mount it and set MODEL_ONNX_PATH accordingly.
       - ./data/uploads:/app/data/uploads
       - ./data/outputs:/app/data/outputs
-      - ./data/models:/app/data/models
-      - ./data/tasks.db:/app/data/tasks.db
+      - ./data/db:/app/data/db
+      - ./data/active_learning:/app/data/active_learning
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
       interval: 20s
       timeout: 5s
       retries: 3
       start_period: 10s
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: all
-              capabilities: [gpu]

@@ -1,0 +1,50 @@
+# Version control & editor artifacts
+.git
+.gitignore
+.github
+.agents
+.vscode
+.idea
+*.swp
+*.swo
+
+# Local virtual environments & caches
+.venv
+.venv-mmdet
+env
+venv
+__pycache__
+*.py[cod]
+.mypy_cache
+.pytest_cache
+.ruff_cache
+.coverage
+htmlcov
+
+# Training artifacts, datasets, and raw media
+work_dirs
+data/dataset
+data/active_learning
+data/uploads/*
+!data/uploads/.gitkeep
+data/outputs/*
+data/db
+data/tasks.db
+data/tasks.db-journal
+data/models/*.pth
+data/models/*.pt
+debug_out
+*.mp4
+*.avi
+*.mov
+*.mkv
+
+# Documentation, tests, and non-runtime folders
+tests
+scripts
+docs
+AI Agent Starter Kit
+*.md
+*.MD
+.env
+.env.local

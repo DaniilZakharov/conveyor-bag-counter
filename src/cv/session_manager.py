@@ -36,8 +36,9 @@ class TruckSessionManager:
         timestamp_sec: float,
         newly_counted_ids: list[int],
         active_tracks_count: int,
+        newly_reversed_ids: list[int] | None = None,
     ) -> TruckLoadingBatch:
-        """Update loading session state with newly counted bags and active conveyor load."""
+        """Update loading session state with forward increments and reverse deductions."""
         if self._active_session is None:
             self._active_session = TruckLoadingBatch(
                 truck_id=self._current_truck_id,
@@ -45,9 +46,8 @@ class TruckSessionManager:
             )
             self.truck_batches.append(self._active_session)
 
-        # Check if new bags were loaded
+        # Forward crossings increment the loaded count (and split batches after long pauses)
         if newly_counted_ids:
-            # If long pause elapsed since last bag, auto-transition to next truck
             if (
                 self._last_bag_time > 0
                 and (timestamp_sec - self._last_bag_time) >= self.pause_threshold_sec
@@ -69,6 +69,16 @@ class TruckSessionManager:
 
             self._active_session.loaded_bags_count += len(newly_counted_ids)
             self._active_session.bag_ids_loaded.extend(newly_counted_ids)
+            self._last_bag_time = timestamp_sec
+
+        # Reverse crossings subtract from the active truck's loaded count
+        if newly_reversed_ids:
+            self._active_session.loaded_bags_count = max(
+                0, self._active_session.loaded_bags_count - len(newly_reversed_ids)
+            )
+            for rev_id in newly_reversed_ids:
+                if rev_id in self._active_session.bag_ids_loaded:
+                    self._active_session.bag_ids_loaded.remove(rev_id)
             self._last_bag_time = timestamp_sec
 
         self._active_session.end_time_sec = timestamp_sec

@@ -11,6 +11,15 @@ try:
 except ImportError:
     TORCH_AVAILABLE = False
 
+try:
+    import onnxruntime as _ort
+
+    ONNXRUNTIME_AVAILABLE = True
+    ONNX_CUDA_AVAILABLE = "CUDAExecutionProvider" in _ort.get_available_providers()
+except ImportError:
+    ONNXRUNTIME_AVAILABLE = False
+    ONNX_CUDA_AVAILABLE = False
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -31,7 +40,7 @@ class Settings(BaseSettings):
     PORT: int = 8000
 
     # Device Configuration
-    DEVICE: Literal["cuda", "cpu", "auto"] = "cuda"
+    DEVICE: Literal["cuda", "cpu", "auto"] = "auto"
 
     # Storage Paths
     BASE_DIR: Path = Path(__file__).resolve().parent.parent
@@ -45,12 +54,14 @@ class Settings(BaseSettings):
     MAX_UPLOAD_SIZE_MB: int = 500
     ALLOWED_VIDEO_EXTENSIONS: set[str] = {".mp4", ".avi", ".mov", ".mkv"}
 
-    # Detection Parameters (MMDetection RTMDet)
+    # Detection Parameters (RTMDet-tiny via ONNX Runtime / MMDetection)
+    DETECTOR_BACKEND: Literal["auto", "onnx", "mmdet", "heuristic"] = "auto"
     MODEL_NAME: str = "rtmdet_tiny_bag"
     MODEL_CONFIG_PATH: Path = BASE_DIR / "config" / "rtmdet_tiny_bag_config.py"
     MODEL_WEIGHTS_PATH: Path = MODELS_DIR / "rtmdet_tiny_bag.pth"
+    MODEL_ONNX_PATH: Path = MODELS_DIR / "rtmdet_tiny_bag.onnx"
     CONFIDENCE_THRESHOLD: float = 0.40
-    NMS_IOU_THRESHOLD: float = 0.45
+    NMS_IOU_THRESHOLD: float = 0.35
 
     # Tracking Parameters (ByteTrack)
     TRACK_HIGH_THRESH: float = 0.50
@@ -77,14 +88,27 @@ class Settings(BaseSettings):
 
     @property
     def resolved_device(self) -> str:
-        """Resolve device dynamically if set to auto or fallback if cuda not available."""
-        if not TORCH_AVAILABLE:
-            return "cpu"
-        if self.DEVICE == "cuda":
-            return "cuda" if torch.cuda.is_available() else "cpu"
+        """Resolve compute device across ONNX Runtime and optional PyTorch."""
         if self.DEVICE == "cpu":
             return "cpu"
-        return "cuda" if torch.cuda.is_available() else "cpu"
+        cuda_ready = ONNX_CUDA_AVAILABLE or (TORCH_AVAILABLE and torch.cuda.is_available())
+        return "cuda" if cuda_ready else "cpu"
+
+    @property
+    def resolved_detector_backend(self) -> str:
+        """Report which detector backend will be selected at runtime."""
+        if self.DETECTOR_BACKEND != "auto":
+            return self.DETECTOR_BACKEND
+        if ONNXRUNTIME_AVAILABLE and self.MODEL_ONNX_PATH.exists():
+            return "onnx"
+        if self.MODEL_CONFIG_PATH.exists() and self.MODEL_WEIGHTS_PATH.exists():
+            try:
+                import mmdet  # noqa: F401
+
+                return "mmdet"
+            except ImportError:
+                pass
+        return "heuristic"
 
     @property
     def line_coordinates(self) -> tuple[tuple[int, int], tuple[int, int]]:

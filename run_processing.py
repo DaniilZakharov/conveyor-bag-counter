@@ -74,12 +74,14 @@ def main() -> None:
     print("-" * 60)
     print(f"Truck batches:          {len(res['truck_batches'])}")
     for truck in res["truck_batches"]:
-        tid = truck.get("truck_id") if isinstance(truck, dict) else truck.truck_id
-        bcount = truck.get("bag_count") if isinstance(truck, dict) else truck.bag_count
-        t_start = truck.get("start_time_sec") if isinstance(truck, dict) else truck.start_time_sec
-        t_end = truck.get("end_time_sec") if isinstance(truck, dict) else truck.end_time_sec
-        t_stat = truck.get("status") if isinstance(truck, dict) else truck.status
-        print(f"  * Truck #{tid}: {bcount} bags [{t_start:.1f}s - {t_end:.1f}s] status={t_stat}")
+        tid = truck["truck_id"]
+        bcount = truck.get("net_loaded", truck.get("loaded_bags_count", 0))
+        stranded = truck.get("stranded_on_belt_count", 0)
+        t_start = truck["start_time_sec"]
+        t_end = truck["end_time_sec"]
+        print(
+            f"  * Truck #{tid}: {bcount} loaded, {stranded} stranded [{t_start:.1f}s - {t_end:.1f}s]"
+        )
     print(f"Total anomaly events:   {res['total_anomalies_count']}")
     print("=" * 60)
 

@@ -290,10 +290,10 @@
       <div id="benchmark-results-content">
         <div class="benchmark-grid">
           <div class="benchmark-engine-card">
-            <div class="engine-title">PyTorch (Базовый)</div>
+            <div class="engine-title" id="bench-py-title">PyTorch (Базовый)</div>
             <div class="engine-fps" id="bench-py-fps">-- <span style="font-size: 1rem;">FPS</span></div>
-            <div class="engine-stat">Задержка (p50): <b id="bench-py-p50">--</b></div>
-            <div class="engine-stat">Задержка (p95): <b id="bench-py-p95">--</b></div>
+            <div class="engine-stat" id="bench-py-stat-1">Задержка (p50): <b id="bench-py-p50">--</b></div>
+            <div class="engine-stat" id="bench-py-stat-2">Задержка (p95): <b id="bench-py-p95">--</b></div>
           </div>
           <div class="benchmark-engine-card highlight">
             <div class="engine-title">ONNX Runtime (Оптимизированный)</div>

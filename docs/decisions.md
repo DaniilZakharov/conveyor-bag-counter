@@ -114,3 +114,22 @@ Enforced strict **temporal splitting**:
 
 ### Consequences
 - Honest, un-inflated validation metrics reflecting real-world generalization over time.
+
+---
+
+## ADR-007: Production Inference via ONNX Runtime & Minimal Docker Image
+
+### Status: Accepted
+
+### Context
+Training `RTMDet-tiny` requires the full OpenMMLab stack (`torch`, `mmcv`, `mmdet`, `mmengine`), which produces 5–8+ GB Docker images and brittle C++/CUDA extension builds across host machines.
+
+### Decision
+1. Decouple **training/export** (`.venv-mmdet`) from **production inference** (Docker runtime).
+2. Export the trained MMDetection `RTMDet-tiny` checkpoint (`data/models/rtmdet_tiny_bag.pth`) to a validated standard ONNX graph (`data/models/rtmdet_tiny_bag.onnx`) by wrapping `extract_feat -> bbox_head` and `DistancePointBBoxCoder` decoding without `mmdeploy`.
+3. Run inference in FastAPI/worker via `ONNXBagDetector` (`onnxruntime` + `opencv-python-headless` + `numpy`) with identical letterbox preprocessing and NMS postprocessing, verified against `mmdet.apis.inference_detector` (mean IoU > 0.99).
+4. Ship a CPU-ready minimal `python:3.11-slim` Docker image (~500 MB) without `torch`/`mmdet` by default, with an optional `docker-compose.gpu.yml` override for `onnxruntime-gpu`.
+
+### Consequences
+- Fast, deterministic `docker compose up --build` on any CPU or GPU host.
+- Real trained MMDetection `RTMDet-tiny` weights run in production instead of falling back to OpenCV heuristics.

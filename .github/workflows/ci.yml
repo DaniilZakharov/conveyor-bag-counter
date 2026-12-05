@@ -21,12 +21,12 @@ jobs:
       - name: Install System Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg libgl1-mesa-glx
+          sudo apt-get install -y ffmpeg libgl1 libglib2.0-0 libgomp1
 
       - name: Install Python Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install ruff mypy pytest pytest-asyncio httpx aiosqlite pydantic pydantic-settings opencv-python-headless polars
+          pip install -e ".[dev]"
 
       - name: Run Ruff Linter
         run: ruff check .

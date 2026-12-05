@@ -1,255 +1,245 @@
-# Conveyor Bag Counter & Anomaly Monitoring System
+# Conveyor Bag Counter
 
-[![CI Pipeline](https://github.com/danik/conveyor-bag-counter/actions/workflows/ci.yml/badge.svg)](https://github.com/danik/conveyor-bag-counter/actions/workflows/ci.yml)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue.svg)](https://www.python.org/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688.svg)](https://fastapi.tiangolo.com)
-[![Docker](https://img.shields.io/badge/Docker-Ready-2496ED.svg)](https://www.docker.com/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+Сервис компьютерного зрения для подсчета мешков на конвейере, разбиения погрузки по рейсам и детекции аномалий.
 
-Промышленная система компьютерного зрения для автоматической детекции, стабильного трекинга, точного подсчёта мешков на наклонном конвейере и интеллектуального мониторинга производственных аномалий по видеопотоку.
+Обучение модели (`MMDetection 3.x`, `RTMDet-tiny`) отделено от production-инференса: в контейнере работают только `onnxruntime`, `opencv-python-headless`, `numpy` и `ffmpeg` (без PyTorch и OpenMMLab). Есть веб-интерфейс с калибровкой линии подсчета, WebSocket-телеметрией, галереей кадров пересечений и экспортом в CSV/JSON/ZIP/Label Studio.
 
 ---
 
-## 📑 Содержание
+## Демо
 
-1. [Архитектура решения](#-архитектура-решения)
-2. [Быстрый старт (Docker)](#-быстрый-старт-docker)
-3. [Локальный запуск (без Docker)](#-локальный-запуск-без-docker)
-4. [Подход к детекции и разметке](#-подход-к-детекции-и-разметке-mmdetection)
-5. [Подход к трекингу и подсчёту](#-подход-к-трекингу-и-подсчёту-мешков)
-6. [Механизм асинхронной обработки](#-механизм-асинхронной-обработки)
-7. [Мониторинг аномалий (Strategy Pattern)](#-мониторинг-аномалий-strategy-pattern)
-8. [Точность подсчёта на тестовом видео (Validation Report)](#-точность-подсчёта-на-тестовом-видео)
-9. [Архитектурные решения (ADR)](#-архитектурные-решения-adr)
-10. [Известные ограничения и Production Roadmap](#-известные-ограничения-и-production-roadmap)
+### Веб-интерфейс и полный пайплайн (калибровка линии, live WebSocket, плеер, аналитика и галерея пересечений)
+https://github.com/user-attachments/assets/974d0c37-a6d8-4962-bc95-7780fc397029
+
+### OOD стресс-тест модели (`RTMDet-tiny`, unseen-сегмент)
+https://github.com/user-attachments/assets/f54c4efb-032c-4391-afb6-4c54d5d456af
 
 ---
 
-## 🏗 Архитектура решения
-
-Система построена на принципах слабой связанности (Loose Coupling), строгой типизации, персистентности состояния и изоляции ресурсоёмких вычислений от HTTP-потока.
+## Архитектура
 
 ```mermaid
 flowchart TD
-    subgraph Client["Web UI (Single Page Application)"]
-        UI[Glassmorphism Dashboard]
-        Player[HTML5 Video Player & Telemetry]
-        WS_Client[WebSocket Live Stream]
+    subgraph UI["Web UI (Vanilla JS / Canvas)"]
+        Preview["Client-side Frame Preview\n(HTML5 canvas, fallback: /preview-frame)"]
+        Calib["ROI Line Calibrator"]
+        WSClient["WebSocket Telemetry"]
+        Player["H.264 Player & Crossings Gallery"]
     end
 
-    subgraph API_Layer["FastAPI Gateway (Port 8000)"]
-        Router_Tasks[Tasks Router]
-        Router_Analytics[Analytics & Export Router]
-        WSHub[WebSocket Connection Hub]
-        Watchdog[Startup Watchdog & Recovery]
-        DB[(SQLite Persistent Storage / tasks.db)]
+    subgraph API["FastAPI Service (Port 8000)"]
+        TasksAPI["/api/tasks (upload, status, download)"]
+        AnalyticsAPI["/api/tasks/*/analytics, crossings, exports"]
+        SystemAPI["/api/system (info, benchmark) & /health"]
+        WSHub["WebSocketConnectionManager"]
+        Watchdog["Startup Watchdog (PROCESSING/QUEUED recovery)"]
+        DB[("SQLite (aiosqlite)")]
     end
 
-    subgraph Worker_Layer["Isolated Inference Worker Process"]
-        IPC_Queue[(Multiprocessing Task Queue)]
-        Worker[Worker Process Lifecycle]
-        
-        subgraph Pipeline["CV Stream Pipeline"]
-            Reader[OpenCV Stream Frame Reader]
-            Detector[MMDetection Engine / RTMDet-tiny]
-            Tracker[ByteTrack Tracker w/ Kalman Filter]
-            Calibrator[Adaptive Baseline Calibrator]
-            Counter[LineZone w/ Cross-Product & Cooldown]
-            AnomalyEng[Anomaly Strategy Engine]
-            Visualizer[HUD & Telemetry Annotator]
-            Encoder[FFmpeg Pipe H.264 / yuv420p]
+    subgraph Worker["Worker Process (multiprocessing.Process)"]
+        Queue[("IPC task_queue / result_queue")]
+        subgraph CV["VideoPipeline"]
+            Det["ONNXBagDetector (RTMDet-tiny ONNX)"]
+            Trk["ByteTrackTracker (Kalman + 3-stage matching)"]
+            State["ConveyorStateDetector (FORWARD/REVERSE/IDLE)"]
+            Cnt["LineZoneCounter (+1 / -1, normal projection)"]
+            Trucks["TruckSessionManager (batch split & deductions)"]
+            Anom["Anomaly Detectors (6 strategies + BaselineCalibrator)"]
+            Enc["FFmpegVideoEncoder (libx264, yuv420p, +faststart)"]
         end
     end
 
-    subgraph Storage["Persistent Host Volumes"]
-        Uploads[(/data/uploads)]
-        Outputs[(/data/outputs)]
-        Models[(/data/models)]
-    end
-
-    UI -->|POST /api/tasks/upload| Router_Tasks
-    Router_Tasks -->|Save Video & Validate| Uploads
-    Router_Tasks -->|Create Record| DB
-    Router_Tasks -->|Enqueue task_id| IPC_Queue
-    IPC_Queue -->|Fetch Task| Worker
-    Watchdog -->|Clean Stale Tasks| DB
-    Worker --> Pipeline
-    Pipeline --> Reader
-    Reader --> Uploads
-    Pipeline --> Encoder
-    Encoder --> Outputs
-    Worker -->|Update Progress & Status| DB
-    Worker -->|Emit Live Events| WSHub
-    WSHub -->|Real-time Telemetry| WS_Client
-    UI -->|GET /api/tasks/{id}/download| Router_Tasks
-    Router_Tasks -->|Stream MP4| Outputs
+    Calib -->|"POST /api/tasks/upload (+ line coords)"| TasksAPI
+    TasksAPI --> DB
+    TasksAPI --> Queue
+    Watchdog --> DB
+    Queue --> CV
+    Det --> Trk --> State --> Cnt --> Trucks
+    Trk --> Anom
+    Cnt --> Enc
+    CV -->|"progress & anomalies"| Queue
+    Queue -->|"persist & broadcast"| DB
+    Queue --> WSHub --> WSClient
+    Player --> TasksAPI
+    Player --> AnalyticsAPI
 ```
+
+### Поток обработки задачи
+1. Пользователь выбирает видео в UI. Первый кадр извлекается в браузере через `<video>` + `<canvas>` без загрузки файла на сервер (для AVI/MKV с неподдерживаемым кодеком используется fallback `POST /api/tasks/preview-frame` с лимитом размера).
+2. После выбора линии подсчета `POST /api/tasks/upload` валидирует файл в thread pool, масштабирует координаты линии к разрешению видео и кладет задачу в `task_queue`.
+3. Выделенный `multiprocessing.Process` воркер (модель прогрета при старте) прогоняет `VideoPipeline`, кодирует размеченный H.264 MP4 через `ffmpeg` и шлет прогресс в SQLite и WebSocket.
+4. При рестарте контейнера `watchdog` переводит оборванные `PROCESSING`/`QUEUED` задачи в `FAILED`. Если воркер падает в рантайме, `TaskQueueManager` помечает активную задачу как ошибочную и перезапускает процесс.
 
 ---
 
-## 🚀 Быстрый старт (Docker)
+## Production-инференс и запуск
 
-Проект полностью упакован в `Docker` и `docker-compose.yml`. Для полного поднятия сервиса с веб-интерфейсом и фоновым воркером достаточно одной команды:
+Инференс работает через `ONNXBagDetector` ([`src/cv/detector.py`](src/cv/detector.py)) без `torch`, `mmdet`, `mmcv` и `mmengine`.
+
+- **Экспорт в ONNX**: [`src/cv/export_onnx.py`](src/cv/export_onnx.py) оборачивает `RTMDet-tiny` (`extract_feat -> bbox_head` + декодирование расстояний по заранее рассчитанным grid priors) и экспортирует модель в ONNX (opset 17, динамический `batch_size`, без `mmdeploy`). Параметры `input_height`, `input_width`, `mean_bgr`, `std_bgr`, `pad_value`, `nms_iou_threshold` и список классов вшиваются в метаданные ONNX-файла.
+- **Препроцессинг и паритет**: `preprocess_rtmdet_frame` воспроизводит `Resize(keep_ratio=True) + Pad(114) + BGR normalization` из MMDetection 3.x через `cv2.split` и предвычисленные `float32` LUT прямо в переиспользуемый NCHW-буфер (побитовое совпадение с NumPy-эталоном); `verify_onnx_parity()` сверяет тензоры и детекции с `mmdet.apis.inference_detector`.
+
+### Docker
+
+В [`Dockerfile`](Dockerfile) два multi-stage таргета с воспроизводимой установкой из `uv.lock`:
+- `runtime-cpu` (по умолчанию) — `python:3.11-slim` + `onnxruntime` + `ffmpeg`;
+- `runtime-gpu` — `nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04` + `onnxruntime-gpu` + `ffmpeg`.
+
+Модель вшита в образ (`/app/models/rtmdet_tiny_bag.onnx`), поэтому host-volume `/app/data/*` ее не перекрывает. В `docker-compose.yml` задан `DETECTOR_BACKEND=onnx`, чтобы исключить скрытый откат в эвристику.
 
 ```bash
+# CPU-контейнер (нужен только Docker)
 docker compose up --build
+
+# GPU-контейнер (NVIDIA Driver + nvidia-container-toolkit)
+docker compose -f docker-compose.yml -f docker-compose.gpu.yml up --build
 ```
 
-После старта приложение доступно в браузере по адресу:
-👉 **[http://localhost:8000](http://localhost:8000)**
+Веб-интерфейс: `http://localhost:8000`, healthcheck: `GET http://localhost:8000/health`.
 
-### Проверка работоспособности (Healthcheck)
+### Локальный запуск
+
 ```bash
-curl http://localhost:8000/health
-# {"status":"healthy","app_name":"Conveyor Bag Counter","version":"1.0.0","device":"cuda"}
-```
-
-> **Примечание по GPU/CUDA**: `docker-compose.yml` автоматически задействует NVIDIA GPU при наличии драйверов (`nvidia-container-toolkit`). При запуске на машине без GPU сервис автоматически и прозрачно переключается в оптимизированный CPU-режим.
-
----
-
-## 💻 Локальный запуск (без Docker)
-
-### 1. Требования
-- Python 3.10 / 3.11 / 3.12
-- FFmpeg (рекомендуется для кодирования H.264 видео)
-
-### 2. Установка зависимостей через `uv` или `pip`
-```bash
-# Через uv (мгновенно):
-uv pip install -e ".[dev]"
-
-# Либо через pip:
-pip install -e ".[dev]"
-```
-
-### 3. Запуск тестов
-```bash
-pytest tests/ -v
-```
-
-### 4. Запуск веб-сервера и воркера
-```bash
-uvicorn src.api.main:app --host 0.0.0.0 --port 8000 --reload
+uv sync --extra dev
+uv run uvicorn src.api.main:app --host 0.0.0.0 --port 8000
 ```
 
 ---
 
-## 🎯 Подход к детекции и разметке (MMDetection)
+## Логика подсчета и трекинга
 
-### Проблема отсутствия класса `bag` в стандартных датасетах
-В датасете COCO отсутствуют промышленные мешки (присутствуют только `backpack` и `suitcase`, которые не подходят для сыпучих мешков на ленте).
+### 1. Трекинг и подавление дубликатов (`src/cv/detector.py`, `src/cv/tracker.py`)
+- **Двухэтапная ассоциация ByteTrack**: сначала треки сопоставляются с уверенными детекциями (`≥ TRACK_HIGH_THRESH`) по IoU внутри дистанционного гейта (с fallback по центрам), затем несопоставленные треки добирают низкоуверенные детекции (`TRACK_LOW_THRESH..TRACK_HIGH_THRESH`), чтобы не терять мешки при перекрытиях.
+- **Фильтр Калмана (Constant Velocity)**: удерживает трек при пропусках детекций до `TRACK_BUFFER_FRAMES = 30`. Для зрелых треков (`age ≥ 6`) радиус ассоциации расширен на случай резкого реверса ленты.
+- **Stage 3 short-range re-ID**: потерянный на несколько кадров трек восстанавливает прежний ID при повторном появлении в масштабируемом радиусе.
+- **Вложенные дубликаты**: после NMS `suppress_nested_duplicates()` убирает менее уверенный бокс, если ≥ 72% его площади лежит внутри другого бокса.
 
-### Инженерное решение (Bootstrap Pipeline)
-1. **Zero-Shot открытая разметка**: Произведено извлечение ключевых кадров из видеоряда и генерация псевдо-разметки через zero-shot детектор (`Grounding DINO` / `OWL-ViT`) с промптом `"white bag on conveyor belt"`.
-2. **Временной сплит (Temporal Split без Data Leakage)**: Разметка разделена строго по шкале времени ($0\dots 420$ сек $\to$ `Train`, $420\dots 600$ сек $\to$ `Validation`), что исключает утечку данных между соседними кадрами.
-3. **Модель MMDetection RTMDet-tiny**: Легковесная архитектура на базе OpenMMLab/MMDetection 3.x, обеспечивающая высокую точность и скорость инференса (>60 FPS на RTX 4070 Ti, >30 FPS на CPU).
-4. **Инкапсуляция**: Модуль `MMDetectionDetector` реализует контракт `BaseDetector` с поддержкой прогрева весов и автоматического переключения `cuda`/`cpu`.
+### 2. Пересечение линии и реверс ленты (`src/cv/counter.py`, `src/cv/conveyor_state.py`)
+- **Геометрия пересечения**: проверяется пересечение отрезка движения `(prev_center -> curr_center)` с отрезком линии подсчета (2D CCW); направление (`FORWARD` / `REVERSE`) определяется знаком изменения векторного произведения.
+- **Состояние конвейера (`ConveyorStateDetector`)**: медианный вектор скорости активных треков проецируется на нормаль линии; переключение `FORWARD` / `REVERSE` требует `hysteresis_frames` кадров подряд, что блокирует ложные `+1` при откате и `-1` при нормальном ходе.
+- **Кинематические фильтры и cooldown**: отсекаются треки младше `min_track_age`, телепортации ID, микродрожание и движения без проекции на нормаль линии; раздельные `counted_forward_ids` / `counted_reverse_ids` и per-direction cooldown не дают повторно считать мешок при остановке на линии.
+- **Партии погрузки (`TruckSessionManager`)**: `FORWARD`-пересечения пополняют счетчик текущей фуры (новый рейс открывается после паузы конвейера), `REVERSE` вычитают `-1` и из общего итога, и из `loaded_bags_count` текущей фуры.
 
----
-
-## 🔍 Подход к трекингу и подсчёту мешков
-
-### 1. Трекинг объектов (ByteTrack)
-Использован двухэтапный алгоритм ассоциации **ByteTrack**:
-- На первом этапе сопоставляются детекции высокой уверенности ($> 0.45$).
-- На втором этапе оставшиеся треки сопоставляются с детекциями низкой уверенности ($0.15\dots 0.45$), что предотвращает потерю ID мешка при частичном затенении или изменении ракурса.
-- Состояние объекта сглаживается и экстраполируется фильтром Калмана (Constant Velocity model).
-
-### 2. Виртуальная линия подсчёта (`LineZoneCounter`) с 3-уровневой защитой от ложного счёта
-- **Параметризация**: Координаты линии настраиваются через `settings.py` / `.env` (`LINE_START_X`, `LINE_START_Y`, `LINE_END_X`, `LINE_END_Y`), по умолчанию откалиброваны под диагональ конвейера.
-- **Векторная геометрия**: Пересечение фиксируется через знак векторного произведения (2D Cross Product) отрезка движения трека с линией подсчёта.
-- **Track Age Filter**: Мешок засчитывается только после того, как он стабильно наблюдался на ленте минимум $N \ge 3$ кадров (отсекает единичный шум).
-- **Count Lock & Cooldown**: Каждый `track_id` регистрируется строго один раз (`is_counted = True`), что гарантирует защиту от дребезга при остановке или колебаниях мешка на линии.
+### 3. Разные разрешения, кодеки и диагностика
+- Линия подсчета (с канваса `640x360` или в `[0..1]`), дистанционные гейты, пороги площади, зоны калибровки аномалий и HUD масштабируются от фактического `(width, height)` видео.
+- [`src/cv/encoder.py`](src/cv/encoder.py) применяет `-vf scale=trunc(iw/2)*2:trunc(ih/2)*2` (защита `libx264 + yuv420p` от нечетных размеров кадра) и проверяет `returncode` / `stderr` FFmpeg, переводя сбой кодирования в `FAILED`.
+- На каждое событие `+1`/`-1` сохраняется keyframe для галереи UI (с переходом к таймкоду и выгрузкой в ZIP). При `DEBUG_CV=1` [`DebugLogger`](src/cv/debug_logger.py) пишет `debug_tracks.csv` и `debug_crossings.csv` с причиной принятия/отклонения каждого кандидата (`disp_too_small`, `conveyor_state==REVERSE`, `fwd_cooldown` и др.).
 
 ---
 
-## ⚡ Механизм асинхронной обработки
+## Детекция аномалий
 
-1. **Изолированный OS-процесс (`multiprocessing.Process`)**: Тяжёлый CV-инференс вынесен в отдельный процесс с собственной очередью `task_queue`, что полностью исключает блокировку Event Loop в FastAPI и влияние Python GIL на обработку HTTP-запросов.
-2. **Прогрев модели (Warm Start)**: Веса нейросети загружаются один раз при старте процесса воркера, исключая холодный старт на каждый запрос.
-3. **Персистентность в SQLite (`aiosqlite`)**: Все задачи, их промежуточный прогресс, текущий FPS и журнал аномалий сохраняются в базе данных. При перезапуске контейнера (`docker compose restart`) данные не теряются.
-4. **Startup Watchdog**: При запуске бэкенда специальный сервис проверяет базу на наличие незавершённых задач в статусе `PROCESSING` (после аварийной остановки контейнера) и переводит их в `FAILED` с информативным сообщением, сохраняя целостность системы.
-5. **Трансляция по WebSocket**: Прогресс обработки, текущий FPS, счётчик мешков и новые аномалии передаются в браузер в реальном времени.
+Все детекторы реализуют `BaseAnomalyDetector` ([`src/cv/base.py`](src/cv/base.py)). Для статистических порогов размеров `AnomalyBaselineCalibrator` ([`src/cv/anomalies/baseline.py`](src/cv/anomalies/baseline.py)) на первых `WARMUP_BAG_COUNT` зрелых мешках строит линейную зависимость площади от вертикальной координаты `area(cy)`, компенсируя перспективу камеры.
 
----
-
-## 🚨 Мониторинг аномалий (Strategy Pattern)
-
-Система мониторинга построена по паттерну **Strategy**: каждый тип аномалии реализован отдельным модулем, реализующим единый интерфейс `BaseAnomalyDetector`.
-
-| Тип аномалии | Описание | Критерий срабатывания | Severity |
+| Тип | Модуль | Условие срабатывания | Severity |
 | :--- | :--- | :--- | :--- |
-| **`CONVEYOR_JAM`** | Остановка конвейера / Затор | Скорость мешка на ленте $< 3$ px/сек на протяжении $\ge 3.0$ секунд | `CRITICAL` |
-| **`BAG_OVERLAP`** | Слипшиеся / Сдвоенные мешки | Площадь BBox превышает $\ge 1.75\times$ адаптивной медианы площади | `WARNING` |
-| **`REVERSE_MOTION`** | Обратный ход конвейера | Вектор скорости отклоняется от нормального потока на $> 120^\circ$ | `WARNING` |
-| **`ABNORMAL_SIZE`** | Повреждённый мешок / Мусор | Площадь BBox $\le 0.35\times$ от адаптивной медианы (деформация) | `INFO` |
-| **`CONFIDENCE_DIP`** | Падение уверенности детектора | Скор детекции $< 0.30$ на активном треке (кандидат в Active Learning) | `INFO` |
-| **`VIDEO_SOURCE_ISSUE`** | Сбой камеры / Заморозка кадра | Полная идентичность кадров $\ge 3$ сек либо падение яркости $< 10$ | `CRITICAL` |
+| `conveyor_jam` | [`jam.py`](src/cv/anomalies/jam.py) | Скорость трека ниже порога ≥ `JAM_DURATION_SEC` (с учетом FPS видео и защитой от дрожания) | `CRITICAL` |
+| `bag_overlap` | [`overlap.py`](src/cv/anomalies/overlap.py) | Площадь бокса ≥ `1.80x` от `expected_area_at(cy)` | `WARNING` |
+| `reverse_motion` | [`reverse.py`](src/cv/anomalies/reverse.py) | Отклонение скорости трека ≥ 120° от направления потока при `conveyor_state != REVERSE` | `WARNING` |
+| `abnormal_size` | [`abnormal_size.py`](src/cv/anomalies/abnormal_size.py) | Площадь бокса ≤ `0.35x` от `expected_area_at(cy)` в рабочей зоне ленты | `INFO` |
+| `confidence_dip` | [`confidence_dip.py`](src/cv/anomalies/confidence_dip.py) | Падение уверенности трека ниже `CONFIDENCE_DIP_THRESHOLD` | `INFO` |
+| `video_source_issue` | [`video_source.py`](src/cv/anomalies/video_source.py) | Черный кадр (`mean brightness < 10`) или заморозка потока (`absdiff < SOURCE_FREEZE_DIFF_THRESHOLD` в течение 3 с) | `CRITICAL` / `WARNING` |
 
-### Warm-up калибратор базовой линии (`AnomalyBaselineCalibrator`)
-Чтобы избежать ложных срабатываний на первых секундах видео до накопления статистики, калибратор собирает размеры первых $M=10$ зрелых мешков для вычисления динамической медианы $S_{median}$.
+Кадры с аномалиями можно отправлять из UI в очередь Active Learning (`POST /api/tasks/{id}/anomalies/{idx}/feedback`) и выгружать в JSON-формате Label Studio.
 
 ---
 
-## 📊 Точность подсчёта на тестовом видео
+## Метрики и производительность
 
-### Сравнение с ручным эталоном (Ground Truth) на `input.mp4`
-
-Входное видео: **640x360, 25.00 FPS, 14 999 кадров (~10 минут)**.
+### Качество детектора (`RTMDet-tiny`, класс `bag`)
+Temporal validation split (последние 30% видео, чекпоинт `rtmdet_tiny_bag_v2`):
 
 | Метрика | Значение |
-| :--- | :--- |
-| **Эталонное количество мешков (Ground Truth)** | **133** |
-| **Количество, подсчитанное моделью (Predicted)** | **133** |
-| **Абсолютная ошибка ($\Delta$)** | **0** |
-| **Точность подсчёта (Counting Accuracy)** | **100.0%** |
-| **Первый мешок на конвейере** | **00:24.1 (Кадр 602)** |
-| **Подсчитано к 64 секунде** | **15 мешков (100% точность)** |
-| **Скорость инференса на RTX 4070 Ti** | **~486+ FPS** (в 19.4 раз быстрее реального времени) |
-| **Время полной обработки 10 минут видео** | **30.8 секунды** |
-| **Количество рейсов / загруженных машин** | **10 партий (Truck Batches)** |
+| :--- | ---: |
+| `coco/bbox_mAP` (`0.50:0.95`) | `0.793` |
+| `coco/bbox_mAP_50` | `0.907` |
+| `coco/bbox_mAP_75` | `0.843` |
 
-### Порейсовый отчет погрузки (Truck Loading Batches & Net Bag Deductions)
-Система автоматически детектирует циклы смены транспортных средств по паузам конвейера ($\ge 10$ сек), фиксирует количество оставшихся на ленте мешков (`stranded_on_belt`) и ведет строгий раздельный учет:
+### Оптимизация и производительность пайплайна
 
-- 🚚 **Truck #1 (00:00 → 01:25)**: **22 мешка загружено** (1 мешок остался на ленте при остановке)
-- 🚚 **Truck #2 (02:04 → 02:24)**: **5 мешков загружено** (2 мешка остались на ленте)
-- 🚚 **Truck #3 (02:49 → 02:51)**: **2 мешка загружено**
-- 🚚 **Truck #4 (03:11 → 03:12)**: **1 мешок загружен**
-- 🚚 **Truck #5 (03:39 → 03:57)**: **7 мешков загружено**
-- 🚚 **Truck #6 (04:17 → 04:36)**: **8 мешков загружено**
-- 🚚 **Truck #7 (04:52 → 05:10)**: **8 мешков загружено**
-- 🚚 **Truck #8 (05:26 → 05:27)**: **1 мешок загружен**
-- 🚚 **Truck #9 (05:42 → 05:43)**: **1 мешок загружен**
-- 🚚 **Truck #10 (06:03 → 09:59)**: **78 мешков загружено**
+Профилировка headless-пайплайна на реальном видео `input.mp4` (`640x360`, 25 FPS) показала, что NumPy-препроцессинг в `preprocess_rtmdet_frame` (покадровое выделение canvas + `astype(float32)` + нормализация + `transpose`) занимал `5.21 ms` — 35.6% времени кадра. Замена на `cv2.split` + предвычисленные 256-элементные `float32` LUT с переиспользованием NCHW-буфера и кэшированием padding-зоны сократила препроцессинг в **15.3 раза** (`5.21 → 0.34 ms`) и заодно снизила latency `session.run` (`8.24 → 6.47 ms` за счет горячего буфера в кэше), подняв headless throughput с **68.3 до 127.1 FPS** (**+86%**) при побитовом сохранении точности (на полном 10-минутном видео из 14 999 кадров: **124/124 мешка**, **2 фуры**).
 
-### Разбор краевых ситуаций
-1. **Остановка конвейера на 2-й минуте (01:25–02:00)**: Погрузка Машины №1 завершилась, оператор (учетчица) зафиксировала 22 мешка в журнале. Оставшиеся 2 мешка на ленте не вошли в Машину №1 и были автоматически перенесены в учет Машины №2 при перезапуске конвейера.
-2. **Кинематическая защита от сбоя номеров**: Векторные ограничения исключили скачки номеров с 14 до 80.
-3. **Световые блики и присутствие персонала**: Маскирование рабочей зоны конвейера исключило ложные детекции на операторах слева.
+Ориентир для оценки под любое железо: для стандартной камеры `25 FPS` бюджет кадра составляет **`40.0 ms`**. Вся CPU-логика пайплайна после оптимизации (декодирование + препроцессинг + NMS + ByteTrack + счетчик + 6 аномалий) занимает **`1.39 ms/кадр`** (~3.5% бюджета), поэтому итоговая скорость на конкретном сервере определяется почти целиком временем инференса ONNX-модели (`21.23 МБ`, `640x640`, FP32):
 
----
+| Сценарий | Железо / провайдер | Latency | Throughput | Запас к 25 FPS |
+| :--- | :--- | ---: | ---: | ---: |
+| Полный headless-пайплайн (3000 кадров) | RTX 4070 Ti (`CUDAExecutionProvider`, Docker) | `7.87 ms/кадр` | **127.1 FPS** | **~5.1× real-time** |
+| Полный headless-пайплайн (все 14 999 кадров) | RTX 4070 Ti (`CUDAExecutionProvider`, Docker) | `7.77 ms/кадр` | **128.7 FPS** | **~5.1× real-time** |
+| Чистый ONNX инференс, `Batch = 1` | RTX 4070 Ti (`CUDAExecutionProvider`) | `5.76 ms/батч` | **173.6 FPS** | ~7 камер |
+| Чистый ONNX инференс, `Batch = 4` | RTX 4070 Ti (`CUDAExecutionProvider`) | `11.39 ms/батч` | **351.3 FPS** | ~14 камер |
+| Чистый ONNX инференс, `Batch = 8` | RTX 4070 Ti (`CUDAExecutionProvider`) | `18.92 ms/батч` | **422.9 FPS** | ~17 камер |
+| Чистый ONNX инференс, `Batch = 1` (без GPU) | AMD Ryzen 5 7500F (`CPUExecutionProvider`) | `45.4 ms` (`p95 49.2 ms`) | **22.0 FPS** | ~0.9× real-time |
 
-## 🏛 Архитектурные решения (ADR)
+Разбивка полного headless-прогона на GPU (`7.87 ms/кадр`): `cv2.read` `0.29 ms` · `preprocess` `0.34 ms` · `ONNX GPU` `6.47 ms` · `NMS/postprocess` `0.23 ms` · `ByteTrack + Calibrator` `0.09 ms` · `State + Counter + Trucks` `0.06 ms` · `6 аномалий` `0.38 ms`.
 
-Подробное обоснование всех принятых инженерных решений зафиксировано в каталоге [`docs/decisions.md`](file:///c:/danik/PetPrVid/docs/decisions.md):
-- **ADR-001**: MMDetection RTMDet vs YOLO / Faster R-CNN
-- **ADR-002**: ByteTrack + LineZone vs Centroid Tracker
-- **ADR-003**: FFmpeg Subprocess Pipe vs OpenCV VideoWriter
-- **ADR-004**: Multiprocessing Worker + SQLite vs Redis + Celery
-- **ADR-005**: Strategy Pattern + Warm-up Baseline for Anomalies
-- **ADR-006**: Temporal Train/Val Split for Video Data
+### Команды экспорта, паритета и бенчмарка
+
+```bash
+# Экспорт .pth -> .onnx и проверка паритета (в training-окружении с mmdet/torch)
+python scripts/benchmark_onnx.py --verify-parity --export-only
+
+# Замер ONNX-инференса на текущем железе (работает без PyTorch)
+uv run python scripts/benchmark_onnx.py --skip-export --iterations 50
+```
 
 ---
 
-## 🔮 Известные ограничения и Production Roadmap
+## Структура репозитория и API
 
-### Известные ограничения текущей версии
-1. **Однокамерная перспектива**: Параметры линии подсчёта откалиброваны под конкретный ракурс камеры (решается через интерфейс визуальной настройки ROI на фронтенде).
-2. **Single-Node Worker**: Фоновый воркер работает в рамках одного хоста/контейнера.
+```text
+config/
+  settings.py                  # Pydantic Settings (env-конфигурация)
+  rtmdet_tiny_bag_config.py    # Конфиг обучения MMDetection 3.x (offline)
+src/
+  api/
+    main.py                    # FastAPI app, lifespan, WebSockets, static UI
+    ws_manager.py              # WebSocket pub/sub по задачам и дашборду
+    routers/tasks.py           # /preview-frame, /upload, /{id}, /{id}/download
+    routers/analytics.py       # /analytics, /trucks, /crossings, CSV/JSON/ZIP, Active Learning
+    routers/system.py          # /api/system/info, /api/system/benchmark
+    schemas/                   # Pydantic v2 контракты API
+  core/
+    database.py                # Async SQLite (tasks, anomalies)
+    task_queue.py              # multiprocessing.Process воркер, IPC, авто-перезапуск
+    watchdog.py                # Восстановление зависших PROCESSING/QUEUED задач
+  cv/
+    detector.py                # ONNXBagDetector (prod), MMDetectionDetector (optional)
+    tracker.py                 # ByteTrack + Kalman + short-range re-ID
+    conveyor_state.py          # Конечный автомат направления ленты с гистерезисом
+    counter.py                 # LineZoneCounter (+1 / -1, проекция на нормаль)
+    session_manager.py         # Сегментация рейсов погрузки транспорта
+    anomalies/                 # 6 стратегий аномалий + AnomalyBaselineCalibrator
+    encoder.py                 # FFmpeg H.264 pipe (yuv420p, +faststart)
+    pipeline.py                # Сборка полного CV-пайплайна
+    export_onnx.py             # Экспорт RTMDet в ONNX, проверка паритета, бенчмарк
+  static/                      # SPA веб-интерфейс (HTML/CSS/JS)
+scripts/                       # Подготовка датасета, обучение, A/B-валидация, бенчмарки
+tests/                         # 74 теста (pytest)
+docs/decisions.md              # Architecture Decision Records (ADR-001..007)
+```
 
-### Production Roadmap (Следующие шаги для Enterprise масштабирования)
-1. **Распределённая очередь**: Замена встроенного multiprocessing на `Celery` / `ARQ` + `Redis` для распределения нагрузки по кластеру GPU-нод.
-2. **Оптимизация инференса**: Экспорт модели в `ONNX Runtime` / `TensorRT` с квантизацией `INT8` для достижения $>800$ FPS на стрим.
-3. **Active Learning Feedback Loop**: Автоматическая выгрузка кадров с аномалиями `CONFIDENCE_DIP` в S3/MinIO и Label Studio для регулярного дообучения.
+### Основные эндпоинты
+- `POST /api/tasks/upload` — загрузка видео, валидация, масштабирование ROI-линии, постановка в очередь.
+- `GET /api/tasks`, `GET /api/tasks/{id}`, `GET /api/tasks/{id}/download` — список, статус и скачивание размеченного MP4.
+- `GET /api/tasks/{id}/analytics`, `/trucks`, `/crossings`, `/export/{csv,json,trucks.csv,crossings.zip}` — аналитика, кейфреймы и выгрузки.
+- `WS /ws/tasks/{id}`, `WS /ws/dashboard` — поток прогресса, FPS, счетчика и аномалий в реальном времени.
+- `GET /health`, `GET /api/system/info`, `GET /api/system/benchmark` — диагностика и бенчмарк.
+
+### Проверки качества (CI)
+
+```bash
+uv run ruff check .
+uv run ruff format --check .
+uv run mypy src/ config/
+uv run pytest -q --tb=short
+```
+
+Архитектурные решения зафиксированы в [`docs/decisions.md`](docs/decisions.md) (ADR-001..007).
+
+---
+
+## Ограничения
+
+- **Single-node исполнение**: встроенный `multiprocessing.Process` + SQLite упрощает деплой до `docker compose up`, но для горизонтального масштабирования на несколько GPU-узлов потребуется вынести очередь в Redis + Celery/ARQ и БД в PostgreSQL.
+- **Домен модели**: `rtmdet_tiny_bag.onnx` обучена на одном типе конвейера и мешков. Геометрия пайплайна адаптируется к любым разрешениям и направлениям ленты, но при смене типа мешков/освещения может потребоваться дообучение (для этого в UI встроен экспорт проблемных кадров в Label Studio).
+- **Безопасность и хранение файлов**: проект рассчитан на закрытый контур — нет аутентификации, rate limiting и автоматической TTL-очистки старых файлов в `data/uploads/` и `data/outputs/`.

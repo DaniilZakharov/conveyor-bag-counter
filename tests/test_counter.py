@@ -358,3 +358,121 @@ def test_conveyor_state_reset() -> None:
     assert csd.state == "REVERSE"
     csd.reset()
     assert csd.state == "FORWARD"
+
+
+def test_small_displacement_rejection_is_logged(tmp_path: object) -> None:
+    """Crossings below min_displacement_px are rejected and logged with the mapped seq_id."""
+    import csv
+    from pathlib import Path
+
+    from src.cv.debug_logger import DebugLogger
+
+    out_dir = Path(str(tmp_path))
+    c = LineZoneCounter(start_point=(0, 100), end_point=(200, 100), min_displacement_px=5.0)
+    with DebugLogger(out_dir, seq_id_map={7: 42}) as dbg:
+        c.set_debug_logger(dbg)
+        t = make_track(7, cx=100.0, cy=101.0, age=4, history_pts=[(100.0, 101.0)])
+        c.update([t], frame_idx=1, timestamp=0.04, conveyor_state="FORWARD")
+        t.y1, t.y2 = 79.0, 119.0  # center moves (100, 101) -> (100, 99), disp=2.0 < 5.0
+        t.age = 5
+        count, newly = c.update([t], frame_idx=2, timestamp=0.08, conveyor_state="FORWARD")
+
+    assert count == 0
+    assert newly == []
+    with open(out_dir / "debug_crossings.csv", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 1
+    assert rows[0]["seq_id"] == "42"
+    assert rows[0]["result"] == "REJECTED"
+    assert rows[0]["reject_reason"].startswith("disp_too_small:")
+
+
+def test_counter_and_conveyor_state_support_arbitrary_belt_directions() -> None:
+    """Counter and ConveyorStateDetector work for top-to-bottom and left-to-right belts."""
+    # Top-to-bottom belt: line drawn right-to-left so FORWARD normal points downward (0, +1)
+    c_down = LineZoneCounter(
+        start_point=(500, 200),
+        end_point=(100, 200),
+        min_track_age=2,
+        max_displacement_px=100.0,
+    )
+    csd_down = ConveyorStateDetector(hysteresis_frames=2)
+    csd_down.set_forward_direction(*c_down.forward_normal)
+
+    down_tracks = [_track_with_velocity(i, dx=0.0, dy=6.0) for i in range(3)]
+    for _ in range(5):
+        state = csd_down.update(down_tracks)
+    assert state == "FORWARD"
+
+    # Bag travels downward across y=200 with 4+ history points
+    t = make_track(
+        1,
+        cx=300.0,
+        cy=190.0,
+        age=5,
+        history_pts=[(300.0, 140.0), (300.0, 155.0), (300.0, 170.0), (300.0, 190.0)],
+    )
+    c_down.update([t], frame_idx=1, timestamp=0.04, conveyor_state=state)
+    t.y1, t.y2 = 195.0, 235.0  # center at (300, 215) -> crosses y=200 downward
+    t.age = 6
+    t.history.append(t.center)
+    total, newly = c_down.update([t], frame_idx=2, timestamp=0.08, conveyor_state=state)
+    assert total == 1
+    assert newly == [1]
+    assert c_down.last_forward_ids == [1]
+    assert c_down.last_reverse_ids == []
+
+    # Left-to-right belt: vertical line drawn top-to-bottom so FORWARD normal points right (+1, 0)
+    c_right = LineZoneCounter(
+        start_point=(300, 50),
+        end_point=(300, 300),
+        min_track_age=2,
+        max_displacement_px=100.0,
+    )
+    t_lr = make_track(
+        2,
+        cx=290.0,
+        cy=180.0,
+        age=5,
+        history_pts=[(240.0, 180.0), (255.0, 180.0), (270.0, 180.0), (290.0, 180.0)],
+    )
+    c_right.update([t_lr], frame_idx=1, timestamp=0.04, conveyor_state="FORWARD")
+    t_lr.x1, t_lr.x2 = 295.0, 335.0  # center at (315, 180) -> crosses x=300 rightward
+    t_lr.age = 6
+    t_lr.history.append(t_lr.center)
+    total_lr, _ = c_right.update([t_lr], frame_idx=2, timestamp=0.08, conveyor_state="FORWARD")
+    assert total_lr == 1
+
+
+def test_conveyor_state_auto_calibrates_diagonal_axis_from_horizontal_line() -> None:
+    """Horizontal line normal (0, -1) auto-calibrates onto the true diagonal conveyor axis."""
+    csd = ConveyorStateDetector(hysteresis_frames=3)
+    csd.set_line_normal(0.0, -1.0)
+
+    diag_fwd = [_track_with_velocity(i, dx=4.0, dy=-3.0) for i in range(3)]
+    for _ in range(20):
+        assert csd.update(diag_fwd) == "FORWARD"
+
+    ux, uy = csd.forward_direction
+    assert ux > 0.7 and uy < -0.5
+
+    diag_rev = [_track_with_velocity(i + 10, dx=-4.0, dy=3.0) for i in range(3)]
+    for _ in range(5):
+        state = csd.update(diag_rev)
+    assert state == "REVERSE"
+
+
+def test_conveyor_state_transitions_to_idle_when_belt_stops_or_empties() -> None:
+    """Stationary bags or an empty belt transition the state machine to IDLE after hysteresis."""
+    csd = ConveyorStateDetector(hysteresis_frames=3)
+    fwd_tracks = [_track_with_velocity(i, dx=6.0, dy=-4.0) for i in range(3)]
+    for _ in range(5):
+        assert csd.update(fwd_tracks) == "FORWARD"
+
+    stationary = [_track_with_velocity(i, dx=0.0, dy=0.0) for i in range(3)]
+    for _ in range(4):
+        state = csd.update(stationary)
+    assert state == "IDLE"
+
+    # Empty belt also remains IDLE
+    assert csd.update([]) == "IDLE"

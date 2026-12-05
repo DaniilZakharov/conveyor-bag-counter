@@ -12,9 +12,11 @@ htmlcov/
 
 # Environments
 .venv/
+.venv-mmdet/
 env/
 venv/
 ENV/
+work_dirs/
 build/
 dist/
 *.egg-info/
@@ -30,15 +32,25 @@ dist/
 *.swo
 
 # Large runtime media & databases (keep directory structure via .gitkeep)
+data/db/
 data/tasks.db
 data/tasks.db-journal
 data/uploads/*
 !data/uploads/.gitkeep
 data/outputs/*
 !data/outputs/.gitkeep
+data/dataset/
+data/active_learning/
 debug_out/
 *.mp4
 !demo.mp4
 
 # Temporary logs
 *.log
+
+# Local AI agent instructions, templates, and personal notes
+.agents/
+AGENTS.md
+docs/ai/
+docs/interview_prep_cheatsheet.md
+AI Agent Starter Kit/

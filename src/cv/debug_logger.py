@@ -1,149 +1,101 @@
-"""Debug CSV logger for diagnosing tracker/counter issues.
+"""CSV debug sink for diagnosing tracker/counter issues (enabled with DEBUG_CV=1).
 
-Writes three separate CSV files during pipeline processing:
-- debug_tracks.csv   — per-frame state of every active track
-- debug_crossings.csv — every crossing attempt (accepted and rejected) with rejection reason
-- debug_tracker.csv  — track lifecycle events (created, lost, dead, re-id)
-
-Usage:
-    from src.cv.debug_logger import DebugLogger
-    logger = DebugLogger(output_dir=Path("debug_out"))
-    # in pipeline loop:
-    logger.log_frame(frame_idx, timestamp_sec, active_tracks, conveyor_state)
-    # in counter (patch _process_crossing / _is_physically_valid_crossing):
-    logger.log_crossing_attempt(...)
-    # in tracker:
-    logger.log_tracker_event(...)
-    # at the end:
-    logger.close()
+Writes ``debug_tracks.csv`` (per-frame state of every active track) and
+``debug_crossings.csv`` (every crossing attempt with its rejection reason).
 """
 
 import csv
+import math
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from src.cv.base import Track
 
+_TRACK_COLUMNS = [
+    "frame_idx",
+    "timestamp_sec",
+    "track_id",
+    "seq_id",
+    "age",
+    "time_since_update",
+    "cx",
+    "cy",
+    "x1",
+    "y1",
+    "x2",
+    "y2",
+    "confidence",
+    "is_counted",
+    "history_len",
+    "conveyor_state",
+]
+_CROSSING_COLUMNS = [
+    "frame_idx",
+    "timestamp_sec",
+    "track_id",
+    "seq_id",
+    "age",
+    "direction",
+    "conveyor_state",
+    "result",
+    "reject_reason",
+    "prev_cx",
+    "prev_cy",
+    "curr_cx",
+    "curr_cy",
+    "displacement_px",
+    "tot_dx",
+    "tot_dy",
+    "tot_dist",
+    "history_len",
+    "last_fwd_time",
+    "last_rev_time",
+    "timestamp_minus_last_fwd",
+    "timestamp_minus_last_rev",
+]
+
+
+def _fmt(value: float | None, digits: int = 3) -> float | str:
+    return "N/A" if value is None else round(value, digits)
+
 
 class DebugLogger:
-    """Lightweight CSV debug sink. Thread-unsafe, single-process only."""
+    """Lightweight single-process CSV debug sink.
 
-    def __init__(self, output_dir: Path | str) -> None:
+    ``seq_id_map`` is the tracker's live internal-id -> sequential bag number mapping,
+    so logged ``seq_id`` values match the "Bag #N" labels in the annotated video.
+    """
+
+    def __init__(self, output_dir: Path | str, seq_id_map: dict[int, int] | None = None) -> None:
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.seq_id_map = seq_id_map if seq_id_map is not None else {}
+        self._files: list[TextIO] = []
+        self._tracks_writer = self._open("debug_tracks.csv", _TRACK_COLUMNS)
+        self._crossings_writer = self._open("debug_crossings.csv", _CROSSING_COLUMNS)
 
-        # --- tracks per frame ---
-        self._tracks_file = open(  # noqa: SIM115
-            self.output_dir / "debug_tracks.csv", "w", newline="", encoding="utf-8"
-        )
-        self._tracks_writer = csv.writer(self._tracks_file)
-        self._tracks_writer.writerow(
-            [
-                "frame_idx",
-                "timestamp_sec",
-                "track_id",
-                "seq_id",
-                "age",
-                "time_since_update",
-                "cx",
-                "cy",
-                "x1",
-                "y1",
-                "x2",
-                "y2",
-                "confidence",
-                "is_counted",
-                "history_len",
-                "conveyor_state",
-            ]
-        )
+    def _open(self, name: str, header: list[str]) -> Any:  # csv writer type is private
+        f = open(self.output_dir / name, "w", newline="", encoding="utf-8")  # noqa: SIM115
+        self._files.append(f)
+        writer = csv.writer(f)
+        writer.writerow(header)
+        return writer
 
-        # --- crossing attempts ---
-        self._crossings_file = open(  # noqa: SIM115
-            self.output_dir / "debug_crossings.csv", "w", newline="", encoding="utf-8"
-        )
-        self._crossings_writer = csv.writer(self._crossings_file)
-        self._crossings_writer.writerow(
-            [
-                "frame_idx",
-                "timestamp_sec",
-                "track_id",
-                "seq_id",
-                "age",
-                "direction",
-                "conveyor_state",
-                "result",
-                "reject_reason",
-                "prev_cx",
-                "prev_cy",
-                "curr_cx",
-                "curr_cy",
-                "displacement_px",
-                "tot_dx",
-                "tot_dy",
-                "tot_dist",
-                "history_len",
-                "last_fwd_time",
-                "last_rev_time",
-                "timestamp_minus_last_fwd",
-                "timestamp_minus_last_rev",
-            ]
-        )
-
-        # --- tracker lifecycle ---
-        self._tracker_file = open(  # noqa: SIM115
-            self.output_dir / "debug_tracker.csv", "w", newline="", encoding="utf-8"
-        )
-        self._tracker_writer = csv.writer(self._tracker_file)
-        self._tracker_writer.writerow(
-            [
-                "frame_idx",
-                "timestamp_sec",
-                "event",
-                "track_id",
-                "seq_id",
-                "cx",
-                "cy",
-                "detail",
-            ]
-        )
-
-    # ------------------------------------------------------------------
-    # Public logging methods
-    # ------------------------------------------------------------------
+    def _seq_id(self, track_id: int) -> int:
+        return self.seq_id_map.get(track_id, track_id)
 
     def log_frame(
-        self,
-        frame_idx: int,
-        timestamp_sec: float,
-        tracks: list[Track],
-        conveyor_state: str,
-        seq_id_map: dict[int, int] | None = None,
+        self, frame_idx: int, timestamp_sec: float, tracks: list[Track], conveyor_state: str
     ) -> None:
         """Log per-frame track state snapshot."""
-        id_map = seq_id_map or {}
         ts = round(timestamp_sec, 3)
         for t in tracks:
             cx, cy = t.center
+            coords = [round(v, 1) for v in (cx, cy, t.x1, t.y1, t.x2, t.y2)]
             self._tracks_writer.writerow(
-                [
-                    frame_idx,
-                    ts,
-                    t.track_id,
-                    id_map.get(t.track_id, t.track_id),
-                    t.age,
-                    t.time_since_update,
-                    round(cx, 1),
-                    round(cy, 1),
-                    round(t.x1, 1),
-                    round(t.y1, 1),
-                    round(t.x2, 1),
-                    round(t.y2, 1),
-                    round(t.confidence, 3),
-                    int(t.is_counted),
-                    len(t.history),
-                    conveyor_state,
-                ]
+                [frame_idx, ts, t.track_id, self._seq_id(t.track_id), t.age, t.time_since_update]
+                + coords
+                + [round(t.confidence, 3), int(t.is_counted), len(t.history), conveyor_state]
             )
 
     def log_crossing_attempt(
@@ -151,88 +103,36 @@ class DebugLogger:
         frame_idx: int,
         timestamp_sec: float,
         track: Track,
-        seq_id: int,
         direction: str,
         conveyor_state: str,
         result: str,
         reject_reason: str,
         prev_pos: tuple[float, float],
-        curr_pos: tuple[float, float],
         last_fwd_time: float | None = None,
         last_rev_time: float | None = None,
     ) -> None:
         """Log one crossing attempt with full diagnostic context."""
-        dx = curr_pos[0] - prev_pos[0]
-        dy = curr_pos[1] - prev_pos[1]
-        disp = (dx * dx + dy * dy) ** 0.5
-
-        tot_dx, tot_dy, tot_dist = 0.0, 0.0, 0.0
+        curr = track.center
+        tot_dx = tot_dy = 0.0
         if len(track.history) >= 2:
-            start_pt = track.history[0]
-            tot_dx = curr_pos[0] - start_pt[0]
-            tot_dy = curr_pos[1] - start_pt[1]
-            tot_dist = (tot_dx * tot_dx + tot_dy * tot_dy) ** 0.5
+            tot_dx, tot_dy = curr[0] - track.history[0][0], curr[1] - track.history[0][1]
 
-        ts = round(timestamp_sec, 3)
-        fwd_delta = round(timestamp_sec - last_fwd_time, 3) if last_fwd_time is not None else "N/A"
-        rev_delta = round(timestamp_sec - last_rev_time, 3) if last_rev_time is not None else "N/A"
+        def since(t: float | None) -> float | None:
+            return None if t is None else timestamp_sec - t
 
         self._crossings_writer.writerow(
-            [
-                frame_idx,
-                ts,
-                track.track_id,
-                seq_id,
-                track.age,
-                direction,
-                conveyor_state,
-                result,
-                reject_reason,
-                round(prev_pos[0], 1),
-                round(prev_pos[1], 1),
-                round(curr_pos[0], 1),
-                round(curr_pos[1], 1),
-                round(disp, 2),
-                round(tot_dx, 2),
-                round(tot_dy, 2),
-                round(tot_dist, 2),
-                len(track.history),
-                round(last_fwd_time, 3) if last_fwd_time is not None else "N/A",
-                round(last_rev_time, 3) if last_rev_time is not None else "N/A",
-                fwd_delta,
-                rev_delta,
-            ]
-        )
-
-    def log_tracker_event(
-        self,
-        frame_idx: int,
-        timestamp_sec: float,
-        event: str,
-        track_id: int,
-        seq_id: int,
-        cx: float,
-        cy: float,
-        detail: str = "",
-    ) -> None:
-        """Log a tracker lifecycle event."""
-        self._tracker_writer.writerow(
-            [
-                frame_idx,
-                round(timestamp_sec, 3),
-                event,
-                track_id,
-                seq_id,
-                round(cx, 1),
-                round(cy, 1),
-                detail,
-            ]
+            [frame_idx, round(timestamp_sec, 3), track.track_id, self._seq_id(track.track_id)]
+            + [track.age, direction, conveyor_state, result, reject_reason]
+            + [round(v, 1) for v in (*prev_pos, *curr)]
+            + [round(v, 2) for v in (math.dist(prev_pos, curr), tot_dx, tot_dy)]
+            + [round(math.hypot(tot_dx, tot_dy), 2), len(track.history)]
+            + [_fmt(last_fwd_time), _fmt(last_rev_time)]
+            + [_fmt(since(last_fwd_time)), _fmt(since(last_rev_time))]
         )
 
     def close(self) -> None:
         """Flush and close all CSV files."""
-        for f in (self._tracks_file, self._crossings_file, self._tracker_file):
-            f.flush()
+        for f in self._files:
             f.close()
 
     def __enter__(self) -> "DebugLogger":
